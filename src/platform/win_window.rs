@@ -414,11 +414,7 @@ mod imp {
 
             unsafe {
                 let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                let target_ex = ((ex & !(WS_EX_APPWINDOW.0 as isize))
-                    & !(WS_EX_TRANSPARENT.0 as isize))
-                    | WS_EX_LAYERED.0 as isize
-                    | WS_EX_TOOLWINDOW.0 as isize
-                    | WS_EX_NOACTIVATE.0 as isize;
+                let target_ex = orb_ex_style(ex);
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, target_ex);
 
                 let z_order = if self.shared.always_on_top.load(Ordering::Acquire) {
@@ -509,11 +505,7 @@ mod imp {
 
             unsafe {
                 let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                let target_ex = ((ex & !(WS_EX_APPWINDOW.0 as isize))
-                    & !(WS_EX_TRANSPARENT.0 as isize)
-                    & !(WS_EX_NOACTIVATE.0 as isize))
-                    | WS_EX_LAYERED.0 as isize
-                    | WS_EX_TOOLWINDOW.0 as isize;
+                let target_ex = card_ex_style(ex);
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, target_ex);
 
                 let z_order = if self.shared.always_on_top.load(Ordering::Acquire) {
@@ -926,13 +918,39 @@ mod imp {
         }
     }
 
+    /// Extended style for compact Orb mode (`240×168`): keeps `WS_EX_LAYERED` so dynamic
+    /// `WS_EX_TRANSPARENT` click-through works outside the circular orb while preserving GPUI's
+    /// `WS_EX_NOREDIRECTIONBITMAP` DirectComposition surface.
+    pub(super) fn orb_ex_style(current_ex: isize) -> isize {
+        ((current_ex & !(WS_EX_APPWINDOW.0 as isize)) & !(WS_EX_TRANSPARENT.0 as isize))
+            | WS_EX_LAYERED.0 as isize
+            | WS_EX_TOOLWINDOW.0 as isize
+            | WS_EX_NOACTIVATE.0 as isize
+    }
+
+    /// Extended style for expanded Card mode (`492×856`, up to `2140+` physical px at 250% DPI):
+    /// MUST strip `WS_EX_LAYERED` while preserving GPUI's native DirectComposition
+    /// `WS_EX_NOREDIRECTIONBITMAP` surface! Combining `WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED`
+    /// without `SetLayeredWindowAttributes` causes Win11 DWM hit-testing to drop clicks below
+    /// `relPhysY ≈ 1660px` (making `Other models` and the Footer click-through!).
+    pub(super) fn card_ex_style(current_ex: isize) -> isize {
+        (current_ex
+            & !(WS_EX_APPWINDOW.0 as isize)
+            & !(WS_EX_LAYERED.0 as isize)
+            & !(WS_EX_TRANSPARENT.0 as isize)
+            & !(WS_EX_NOACTIVATE.0 as isize))
+            | WS_EX_TOOLWINDOW.0 as isize
+    }
+
     fn configure_borderless_transparent_hwnd(hwnd: HWND, always_on_top: bool) {
         unsafe {
             SetWindowLongPtrW(hwnd, GWL_STYLE, WS_POPUP.0 as isize);
 
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let mut target_ex = (ex & !(WS_EX_APPWINDOW.0 as isize))
-                | WS_EX_LAYERED.0 as isize
+            let mut target_ex = (ex
+                & !(WS_EX_APPWINDOW.0 as isize)
+                & !(WS_EX_LAYERED.0 as isize)
+                & !(WS_EX_TRANSPARENT.0 as isize))
                 | WS_EX_TOOLWINDOW.0 as isize;
             if always_on_top {
                 target_ex |= WS_EX_TOPMOST.0 as isize;
@@ -1283,5 +1301,38 @@ mod tests {
         assert_eq!(h, 680 - 8);
         assert_eq!(y, 4);
         assert!(x + w <= 1280 - 4);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn card_ex_style_strips_ws_ex_layered_to_preserve_full_height_hit_testing() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        };
+
+        let orb_initial = (WS_EX_NOREDIRECTIONBITMAP.0
+            | WS_EX_LAYERED.0
+            | WS_EX_TOOLWINDOW.0
+            | WS_EX_TOPMOST.0
+            | WS_EX_NOACTIVATE.0
+            | WS_EX_TRANSPARENT.0) as isize;
+
+        let card = imp::card_ex_style(orb_initial);
+        assert_ne!(card & WS_EX_NOREDIRECTIONBITMAP.0 as isize, 0);
+        assert_ne!(card & WS_EX_TOOLWINDOW.0 as isize, 0);
+        assert_ne!(card & WS_EX_TOPMOST.0 as isize, 0);
+        assert_eq!(card & WS_EX_LAYERED.0 as isize, 0, "Card must strip WS_EX_LAYERED");
+        assert_eq!(card & WS_EX_TRANSPARENT.0 as isize, 0);
+        assert_eq!(card & WS_EX_NOACTIVATE.0 as isize, 0);
+        assert_eq!(card & WS_EX_APPWINDOW.0 as isize, 0);
+
+        let orb = imp::orb_ex_style(card | WS_EX_APPWINDOW.0 as isize);
+        assert_ne!(orb & WS_EX_NOREDIRECTIONBITMAP.0 as isize, 0);
+        assert_ne!(orb & WS_EX_LAYERED.0 as isize, 0);
+        assert_ne!(orb & WS_EX_TOOLWINDOW.0 as isize, 0);
+        assert_ne!(orb & WS_EX_NOACTIVATE.0 as isize, 0);
+        assert_eq!(orb & WS_EX_TRANSPARENT.0 as isize, 0);
+        assert_eq!(orb & WS_EX_APPWINDOW.0 as isize, 0);
     }
 }

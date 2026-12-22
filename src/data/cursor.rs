@@ -337,6 +337,8 @@ pub fn load_cached_result(cache_path: &Path, ttl_secs: u64) -> CursorFetchResult
             event_count: events.len() as u64,
             file_count: 1,
             last_updated: Some(cache.fetched_at),
+            enabled: true,
+            detected: true,
         };
         CursorFetchResult {
             events,
@@ -345,6 +347,7 @@ pub fn load_cached_result(cache_path: &Path, ttl_secs: u64) -> CursorFetchResult
             backfill_progress,
         }
     } else {
+        let detected = cache_path.is_file() || is_cli_available();
         CursorFetchResult {
             events: Vec::new(),
             status: SourceStatus {
@@ -354,6 +357,8 @@ pub fn load_cached_result(cache_path: &Path, ttl_secs: u64) -> CursorFetchResult
                 event_count: 0,
                 file_count: 0,
                 last_updated: None,
+                enabled: true,
+                detected,
             },
             fetched_at: DateTime::<Utc>::UNIX_EPOCH,
             backfill_progress: None,
@@ -669,6 +674,8 @@ pub fn fetch_cursor_blocking(cache_path: &Path, timeout_secs: u64) -> CursorFetc
                 event_count: events.len() as u64,
                 file_count: 1,
                 last_updated: Some(now),
+                enabled: true,
+                detected: true,
             },
             events,
             fetched_at: now,
@@ -688,6 +695,8 @@ pub fn fetch_cursor_blocking(cache_path: &Path, timeout_secs: u64) -> CursorFetc
                 event_count: events.len() as u64,
                 file_count: 1,
                 last_updated: Some(prev_cache.fetched_at),
+                enabled: true,
+                detected: true,
             },
             events,
             fetched_at: now,
@@ -712,6 +721,8 @@ pub fn fetch_cursor_blocking(cache_path: &Path, timeout_secs: u64) -> CursorFetc
             event_count: 0,
             file_count: 0,
             last_updated: None,
+            enabled: true,
+            detected: is_cli_available(),
         },
         fetched_at: now,
         backfill_progress: None,
@@ -793,6 +804,8 @@ pub fn backfill_next_cursor_month_blocking(
             event_count: events.len() as u64,
             file_count: 1,
             last_updated: Some(now),
+            enabled: true,
+            detected: true,
         },
         events,
         fetched_at: now,
@@ -991,6 +1004,11 @@ fn run_cursor_inclusive_slice(
         timeout,
     )?;
     parse_cursor_cli_json(&stdout, since_inclusive, until_inclusive)
+}
+
+/// Returns true if the `cursor-usage` CLI binary is discoverable on this machine.
+pub fn is_cli_available() -> bool {
+    resolve_cursor_cmd().is_some()
 }
 
 #[cfg(windows)]

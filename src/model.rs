@@ -11,15 +11,47 @@ pub enum ToolSource {
     ClaudeCode,
     Codex,
     Cursor,
+    WorkBuddy,
+    OpenCode,
 }
 
 impl ToolSource {
-    pub const ALL: [ToolSource; 4] = [
+    /// Core 4 sources enabled by default.
+    pub const CORE: [ToolSource; 4] = [
         ToolSource::Antigravity,
         ToolSource::ClaudeCode,
         ToolSource::Codex,
         ToolSource::Cursor,
     ];
+
+    /// Optional opt-in sources (disabled by default until enabled by user).
+    pub const OPTIONAL: [ToolSource; 2] = [ToolSource::WorkBuddy, ToolSource::OpenCode];
+
+    /// All supported sources in canonical display order.
+    pub const ALL: [ToolSource; 6] = [
+        ToolSource::Antigravity,
+        ToolSource::ClaudeCode,
+        ToolSource::Codex,
+        ToolSource::Cursor,
+        ToolSource::WorkBuddy,
+        ToolSource::OpenCode,
+    ];
+
+    pub fn is_optional(self) -> bool {
+        matches!(self, ToolSource::WorkBuddy | ToolSource::OpenCode)
+    }
+
+    pub fn from_slug(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "antigravity" | "ag" => Some(ToolSource::Antigravity),
+            "claude_code" | "claude-code" | "claude" => Some(ToolSource::ClaudeCode),
+            "codex" => Some(ToolSource::Codex),
+            "cursor" => Some(ToolSource::Cursor),
+            "workbuddy" | "work_buddy" | "work-buddy" => Some(ToolSource::WorkBuddy),
+            "opencode" | "open_code" | "open-code" => Some(ToolSource::OpenCode),
+            _ => None,
+        }
+    }
 
     pub fn display_name(self) -> &'static str {
         match self {
@@ -27,6 +59,8 @@ impl ToolSource {
             ToolSource::ClaudeCode => "Claude Code",
             ToolSource::Codex => "Codex",
             ToolSource::Cursor => "Cursor",
+            ToolSource::WorkBuddy => "WorkBuddy",
+            ToolSource::OpenCode => "OpenCode",
         }
     }
 
@@ -36,6 +70,8 @@ impl ToolSource {
             ToolSource::ClaudeCode => "Claude",
             ToolSource::Codex => "Codex",
             ToolSource::Cursor => "Cursor",
+            ToolSource::WorkBuddy => "WorkBuddy",
+            ToolSource::OpenCode => "OpenCode",
         }
     }
 
@@ -46,6 +82,8 @@ impl ToolSource {
             ToolSource::ClaudeCode => "claude_code",
             ToolSource::Codex => "codex",
             ToolSource::Cursor => "cursor",
+            ToolSource::WorkBuddy => "workbuddy",
+            ToolSource::OpenCode => "opencode",
         }
     }
 
@@ -56,6 +94,8 @@ impl ToolSource {
             ToolSource::ClaudeCode => "agent_claude",
             ToolSource::Codex => "agent_codex",
             ToolSource::Cursor => "agent_cursor",
+            ToolSource::WorkBuddy => "agent_workbuddy",
+            ToolSource::OpenCode => "agent_opencode",
         }
     }
 
@@ -72,6 +112,8 @@ impl ToolSource {
             ToolSource::ClaudeCode => &[0xE88A64, 0xF2B488, 0xDF7052, 0xF6CA9F, 0xCC6148],
             ToolSource::Cursor => &[0x3FD8B6, 0x6AE6CB, 0x2BBF9F, 0x90F0DC],
             ToolSource::Codex => &[0xECEFF4, 0xC7D1DF, 0xA8B4C6],
+            ToolSource::WorkBuddy => &[0x7C6CF6, 0x988BFF, 0x6656E5, 0xB4AAFF, 0x5647CC],
+            ToolSource::OpenCode => &[0xF0C35E, 0xF6D686, 0xDFA83F, 0xFAE5AE, 0xC9922E],
         }
     }
 }
@@ -84,6 +126,12 @@ pub enum Provider {
     Anthropic,
     OpenAI,
     DeepSeek,
+    Hunyuan,
+    Qwen,
+    Glm,
+    Kimi,
+    MiniMax,
+    Doubao,
     Cursor,
     Other,
 }
@@ -95,6 +143,12 @@ impl Provider {
             Provider::Anthropic => "Anthropic",
             Provider::OpenAI => "OpenAI",
             Provider::DeepSeek => "DeepSeek",
+            Provider::Hunyuan => "Hunyuan",
+            Provider::Qwen => "Qwen",
+            Provider::Glm => "GLM",
+            Provider::Kimi => "Kimi",
+            Provider::MiniMax => "MiniMax",
+            Provider::Doubao => "Doubao",
             Provider::Cursor => "Cursor",
             Provider::Other => "Other",
         }
@@ -107,6 +161,12 @@ impl Provider {
             Provider::Anthropic => "anthropic",
             Provider::OpenAI => "openai",
             Provider::DeepSeek => "deepseek",
+            Provider::Hunyuan => "hunyuan",
+            Provider::Qwen => "qwen",
+            Provider::Glm => "glm",
+            Provider::Kimi => "kimi",
+            Provider::MiniMax => "minimax",
+            Provider::Doubao => "doubao",
             Provider::Cursor => "cursor",
             Provider::Other => "generic",
         }
@@ -119,6 +179,12 @@ impl Provider {
             Provider::DeepSeek => 0x6C7BF2,
             Provider::OpenAI => 0xECEEF2,
             Provider::Anthropic => 0xC99A78,
+            Provider::Hunyuan => 0x4E92FF,
+            Provider::Qwen => 0x7C6CF6,
+            Provider::Glm => 0x5C8DF5,
+            Provider::Kimi => 0x6AA8FF,
+            Provider::MiniMax => 0xE57A6D,
+            Provider::Doubao => 0x4EC0FF,
             Provider::Cursor => 0x4EC9B0,
             Provider::Other => 0x6E7178,
         }
@@ -574,7 +640,11 @@ pub enum SourceHealth {
     Error,
 }
 
-/// Sync status for one of the 4 tools.
+fn default_true() -> bool {
+    true
+}
+
+/// Sync status for one of the supported tools.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceStatus {
     pub tool: ToolSource,
@@ -583,6 +653,12 @@ pub struct SourceStatus {
     pub event_count: u64,
     pub file_count: usize,
     pub last_updated: Option<DateTime<Utc>>,
+    /// Whether this telemetry source is currently enabled in user settings.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Whether local logs / CLI data were detected on this machine for this source.
+    #[serde(default)]
+    pub detected: bool,
 }
 
 /// Complete immutable snapshot consumed by GPUI views and the Share PNG exporter.

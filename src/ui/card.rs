@@ -3,9 +3,9 @@ use std::rc::Rc;
 
 use chrono::NaiveDate;
 use gpui::{
-    Bounds, BoxShadow, Hsla, IntoElement, MouseButton, ParentElement, PathBuilder, Pixels, Styled,
-    Window, bounds, canvas, div, fill, linear_color_stop, linear_gradient, point, prelude::*, px,
-    rgb, rgba, size,
+    Bounds, BoxShadow, Hsla, IntoElement, MouseButton, MouseDownEvent, ParentElement, PathBuilder,
+    Pixels, ScrollHandle, Styled, Window, bounds, canvas, div, fill, linear_color_stop,
+    linear_gradient, point, prelude::*, px, rgb, rgba, size,
 };
 
 use crate::config::{CURSOR_TTL_1D, CURSOR_TTL_1H, CURSOR_TTL_6H, CURSOR_TTL_MANUAL};
@@ -22,7 +22,7 @@ use crate::ui::theme::{
     ACCENT_BLUE, CARD_BG, CARD_BG_TOP, CARD_BORDER_SUBTLE, CARD_POPOVER_BG, CARD_RADIUS,
     CARD_SHADOW_PAD_BOTTOM, CARD_SHADOW_PAD_TOP, CARD_SHADOW_PAD_X, CARD_SURFACE, CARD_WIDTH,
     DASHED_BORDER, PROGRESS_TRACK, STATUS_ERR, STATUS_MUTED, STATUS_OK, STATUS_STALE, TEXT_DIM,
-    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, hex_hsla, hex_rgb,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, hex_hsla, hex_rgb, relative_luminance,
 };
 use crate::ui::trend_chart::{TrendChartParams, TrendGranularity, render_trend_view};
 
@@ -57,6 +57,8 @@ pub struct CardRenderState<'a> {
     pub today: NaiveDate,
     pub gauge_bounds_cell: Rc<Cell<Bounds<Pixels>>>,
     pub chart_bounds_cell: Rc<Cell<Bounds<Pixels>>>,
+    pub card_scroll_handle: &'a ScrollHandle,
+    pub filter_scroll_handle: &'a ScrollHandle,
 }
 
 #[derive(Clone)]
@@ -77,6 +79,7 @@ pub struct CardActions {
     pub on_date_apply: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_date_reset: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_select_tool_filter: Rc<dyn Fn(Option<ToolSource>, &mut Window, &mut gpui::App)>,
+    pub on_toggle_source_enabled: Rc<dyn Fn(ToolSource, bool, &mut Window, &mut gpui::App)>,
     pub on_select_metric_mode: Rc<dyn Fn(MetricMode, &mut Window, &mut gpui::App)>,
     pub on_toggle_always_on_top: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_toggle_show_orb: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
@@ -130,6 +133,53 @@ fn render_right_aligned_bar(percentage: f64, color_hex: u32, highlighted: bool, 
     )
     .w_full()
     .h(px(4.5))
+}
+
+/// Computes `(thumb_top_offset, thumb_height)` for the minimal right-edge scrollbar pill.
+/// Returns `None` when the container does not overflow (`max_scroll_y <= 1.0`).
+pub fn compute_scrollbar_thumb(
+    viewport_h: f32,
+    scroll_offset_y: f32,
+    max_scroll_y: f32,
+) -> Option<(f32, f32)> {
+    if max_scroll_y <= 1.0 || viewport_h <= 24.0 {
+        return None;
+    }
+    let pad = 10.0_f32;
+    let track_h = (viewport_h - pad * 2.0).max(24.0);
+    let content_h = viewport_h + max_scroll_y;
+    let thumb_h = ((viewport_h / content_h) * track_h).clamp(28.0, track_h);
+    // GPUI scroll offsets are negative as content scrolls down (`0.0` at top, `-max_scroll_y` at bottom).
+    let scrolled = (-scroll_offset_y).clamp(0.0, max_scroll_y);
+    let ratio = (scrolled / max_scroll_y).clamp(0.0, 1.0);
+    let thumb_top = pad + ratio * (track_h - thumb_h);
+    Some((thumb_top, thumb_h))
+}
+
+/// Renders a sleek, zero-layout-shift right-edge scrollbar indicator driven directly by `ScrollHandle`.
+fn render_scrollbar_overlay(scroll_handle: ScrollHandle) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |b: Bounds<Pixels>, _, window: &mut Window, _| {
+            let max_y = f32::from(scroll_handle.max_offset().y);
+            let offset_y = f32::from(scroll_handle.offset().y);
+            let view_h = f32::from(b.size.height);
+            let Some((thumb_top, thumb_h)) = compute_scrollbar_thumb(view_h, offset_y, max_y)
+            else {
+                return;
+            };
+            let thumb_w = 3.5_f32;
+            let x = f32::from(b.origin.x) + f32::from(b.size.width) - thumb_w - 3.5;
+            let y = f32::from(b.origin.y) + thumb_top;
+            let rect = bounds(point(px(x), px(y)), size(px(thumb_w), px(thumb_h)));
+            window.paint_quad(fill(rect, rgba(0xffffff32)).corner_radii(px(thumb_w * 0.5)));
+        },
+    )
+    .absolute()
+    .top_0()
+    .right_0()
+    .bottom_0()
+    .w(px(10.0))
 }
 
 /// Renders a crisp dashed rounded rectangle border via GPUI `PathBuilder::dash_array`.
@@ -442,7 +492,6 @@ fn render_other_models_card(
         .relative()
         .w_full()
         .rounded(px(14.0))
-        .cursor_pointer()
         .when(is_hovered || state.other_expanded, |s| {
             s.bg(rgba(0xffffff05))
         })
@@ -450,19 +499,23 @@ fn render_other_models_card(
         .on_hover(move |h: &bool, window, cx| {
             on_hover(if *h { Some(other_seg_idx) } else { None }, window, cx);
         })
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(move |_, window, cx| {
-            on_toggle(window, cx);
-        })
         // Crisp dashed rounded border painted via canvas
         .child(render_dashed_border_canvas(14.0, border_col))
-        // Summary row matching screenshot
+        // Clickable summary header ONLY (never wraps expanded list so clicks inside list never collapse Other models)
         .child(
             div()
+                .id("other-models-header")
                 .relative()
                 .w_full()
                 .px(px(14.0))
                 .py(px(13.0))
+                .rounded(px(14.0))
+                .cursor_pointer()
+                .hover(|h| h.bg(rgba(0xffffff06)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| {
+                    on_toggle(window, cx);
+                })
                 .flex()
                 .items_center()
                 .justify_between()
@@ -481,18 +534,36 @@ fn render_other_models_card(
                                 .gap(px(1.5))
                                 .child(
                                     div()
-                                        .text_size(px(14.5))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .line_height(px(19.0))
-                                        .text_color(hex_rgb(TEXT_PRIMARY))
-                                        .child("Other models"),
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(14.5))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .line_height(px(19.0))
+                                                .text_color(hex_rgb(TEXT_PRIMARY))
+                                                .child("Other models"),
+                                        )
+                                        .child(render_ui_icon(
+                                            UiIcon::ChevronDown,
+                                            11.0,
+                                            hex_hsla(
+                                                TEXT_MUTED,
+                                                if state.other_expanded { 0.95 } else { 0.65 },
+                                            ),
+                                        )),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(12.5))
                                         .line_height(px(16.0))
                                         .text_color(hex_rgb(TEXT_MUTED))
-                                        .child(other.model_count.to_string()),
+                                        .child(if state.other_expanded {
+                                            format!("{} · 点击收起", other.model_count)
+                                        } else {
+                                            other.model_count.to_string()
+                                        }),
                                 ),
                         ),
                 )
@@ -521,20 +592,19 @@ fn render_other_models_card(
         );
 
     if state.other_expanded && !other.models.is_empty() {
+        // Expanded list lives directly in unified `#card-body-scroll` flow (no nested scroll trap!).
         let mut list = div()
             .id("other-models-expanded-list")
             .relative()
             .w_full()
-            .max_h(px(210.0))
-            .overflow_y_scroll()
-            .px(px(14.0))
+            .px(px(12.0))
             .pb(px(12.0))
             .pt(px(8.0))
             .border_t_1()
             .border_color(rgba(0xffffff0f))
             .flex()
             .flex_col()
-            .gap(px(8.0));
+            .gap(px(6.0));
 
         for (i, m) in other.models.iter().enumerate() {
             let on_click_m = Rc::clone(&actions.on_click_model);
@@ -672,12 +742,17 @@ fn render_filter_popover(state: &CardRenderState<'_>, actions: &CardActions) -> 
             .child("全部"),
     );
 
-    for (idx, tool) in ToolSource::ALL.into_iter().enumerate() {
+    // Show only currently enabled sources in the filter pills so disabled optional sources never clutter.
+    let enabled_statuses: Vec<_> = state
+        .snapshot
+        .source_status
+        .iter()
+        .filter(|s| s.enabled)
+        .collect();
+    for (idx, status) in enabled_statuses.iter().enumerate() {
+        let tool = status.tool;
         let active = state.query.tool_filter == Some(tool);
-        let status = state.snapshot.source_status.iter().find(|s| s.tool == tool);
-        let dot_col = status
-            .map(|s| health_dot_color(s.health))
-            .unwrap_or(STATUS_MUTED);
+        let dot_col = health_dot_color(status.health);
         let on_sel = Rc::clone(&actions.on_select_tool_filter);
 
         tool_pills = tool_pills.child(
@@ -763,46 +838,102 @@ fn render_filter_popover(state: &CardRenderState<'_>, actions: &CardActions) -> 
         );
     }
 
-    // Compact source status diagnostics lines
+    // Interactive source enable/disable & status rows (core 4 + optional WorkBuddy/OpenCode)
     let mut status_lines = div().flex().flex_col().gap(px(4.0)).w_full();
-    for s in &state.snapshot.source_status {
-        let dot_col = health_dot_color(s.health);
-        let right_txt = match s.health {
-            SourceHealth::Ok | SourceHealth::Stale => {
-                format!("{} 条", s.event_count)
-            }
-            SourceHealth::Unavailable => "未检测到".to_string(),
-            SourceHealth::Error => s
-                .message
-                .clone()
-                .unwrap_or_else(|| "同步异常".to_string()),
+    for (idx, s) in state.snapshot.source_status.iter().enumerate() {
+        let tool = s.tool;
+        let enabled = s.enabled;
+        let is_optional = tool.is_optional();
+        let dot_col = if enabled {
+            health_dot_color(s.health)
+        } else if s.detected {
+            tool.brand_color_hex()
+        } else {
+            STATUS_MUTED
         };
+        let (status_txt, status_col) = if enabled {
+            match s.health {
+                SourceHealth::Ok | SourceHealth::Stale => {
+                    (format!("{} 条", s.event_count), hex_hsla(TEXT_DIM, 1.0))
+                }
+                SourceHealth::Unavailable => ("未检测到".to_string(), hex_hsla(TEXT_DIM, 1.0)),
+                SourceHealth::Error => (
+                    s.message
+                        .clone()
+                        .unwrap_or_else(|| "同步异常".to_string()),
+                    hex_hsla(STATUS_ERR, 0.90),
+                ),
+            }
+        } else if s.detected {
+            ("已检测到本地日志".to_string(), hex_hsla(tool.brand_color_hex(), 0.92))
+        } else {
+            ("未检测到".to_string(), hex_hsla(TEXT_DIM, 0.85))
+        };
+
+        let on_toggle_src = Rc::clone(&actions.on_toggle_source_enabled);
+
         status_lines = status_lines.child(
             div()
+                .id(("src-toggle-row", idx))
+                .h(px(27.0))
+                .px(px(7.0))
+                .rounded(px(7.0))
                 .flex()
                 .items_center()
                 .justify_between()
-                .text_size(px(10.5))
+                .gap(px(6.0))
+                .cursor_pointer()
+                .hover(|h| h.bg(rgba(0xffffff0b)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| on_toggle_src(tool, !enabled, window, cx))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap(px(6.0))
-                        .child(div().w(px(5.5)).h(px(5.5)).rounded_full().bg(hex_rgb(dot_col)))
+                        .min_w_0()
+                        .child(div().w(px(5.5)).h(px(5.5)).rounded_full().flex_shrink_0().bg(hex_rgb(dot_col)))
                         .child(
                             div()
-                                .text_color(hex_rgb(TEXT_SECONDARY))
-                                .child(s.tool.display_name()),
-                        ),
+                                .text_size(px(11.5))
+                                .text_color(if enabled {
+                                    hex_rgb(TEXT_PRIMARY)
+                                } else {
+                                    hex_rgb(TEXT_SECONDARY)
+                                })
+                                .whitespace_nowrap()
+                                .child(tool.display_name()),
+                        )
+                        .when(is_optional, |el| {
+                            el.child(
+                                div()
+                                    .px(px(4.5))
+                                    .py(px(0.5))
+                                    .rounded(px(4.0))
+                                    .bg(rgba(0xffffff0c))
+                                    .text_size(px(9.0))
+                                    .text_color(hex_rgb(TEXT_MUTED))
+                                    .child("可选"),
+                            )
+                        }),
                 )
                 .child(
                     div()
-                        .text_color(hex_rgb(TEXT_DIM))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .max_w(px(150.0))
-                        .child(right_txt),
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(status_col)
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .max_w(px(96.0))
+                                .child(status_txt),
+                        )
+                        .child(render_mini_toggle_pill(enabled, tool.brand_color_hex())),
                 ),
         );
     }
@@ -821,9 +952,12 @@ fn render_filter_popover(state: &CardRenderState<'_>, actions: &CardActions) -> 
             div()
                 .id("filter-popover-panel")
                 .absolute()
-                .top(px(48.0))
+                .top(px(46.0))
                 .right(px(16.0))
-                .w(px(296.0))
+                .w(px(312.0))
+                .max_h(px(650.0))
+                .overflow_y_scroll()
+                .track_scroll(state.filter_scroll_handle)
                 .p(px(14.0))
                 .rounded(px(16.0))
                 .bg(hex_rgb(CARD_POPOVER_BG))
@@ -838,7 +972,7 @@ fn render_filter_popover(state: &CardRenderState<'_>, actions: &CardActions) -> 
                 }])
                 .flex()
                 .flex_col()
-                .gap(px(12.0))
+                .gap(px(11.0))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 // Tool source filter
                 .child(
@@ -1083,7 +1217,7 @@ fn render_filter_popover(state: &CardRenderState<'_>, actions: &CardActions) -> 
                                 .child(render_toggle_pill(state.show_orb)),
                         ),
                 )
-                // Per-source sync status summary
+                // Per-source enable/disable & sync status section
                 .when(!state.snapshot.source_status.is_empty(), |el| {
                     el.child(
                         div()
@@ -1095,14 +1229,38 @@ fn render_filter_popover(state: &CardRenderState<'_>, actions: &CardActions) -> 
                             .gap(px(5.0))
                             .child(
                                 div()
-                                    .text_size(px(10.5))
-                                    .text_color(hex_rgb(TEXT_DIM))
-                                    .child("数据源状态"),
+                                    .text_size(px(11.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(hex_rgb(TEXT_MUTED))
+                                    .child("数据源开关与状态"),
                             )
                             .child(status_lines),
                     )
                 }),
         )
+}
+
+fn render_mini_toggle_pill(enabled: bool, accent_hex: u32) -> impl IntoElement {
+    let knob_hex = if enabled && relative_luminance(accent_hex) > 0.62 {
+        0x16181F
+    } else {
+        0xFFFFFF
+    };
+    div()
+        .w(px(26.0))
+        .h(px(15.0))
+        .p(px(1.5))
+        .rounded_full()
+        .bg(if enabled {
+            hex_rgb(accent_hex)
+        } else {
+            rgb(0x2F3139)
+        })
+        .flex()
+        .items_center()
+        .when(enabled, |el| el.justify_end())
+        .when(!enabled, |el| el.justify_start())
+        .child(div().w(px(12.0)).h(px(12.0)).rounded_full().bg(rgb(knob_hex)))
 }
 
 fn render_toggle_pill(enabled: bool) -> impl IntoElement {
@@ -1207,6 +1365,7 @@ pub fn render_card(state: CardRenderState<'_>, actions: CardActions) -> impl Int
             div()
                 .w_full()
                 .pt(px(20.0))
+                .pb(px(14.0))
                 .px(px(18.0))
                 .flex()
                 .flex_col()
@@ -1443,8 +1602,10 @@ pub fn render_card(state: CardRenderState<'_>, actions: CardActions) -> impl Int
         None
     };
 
-    // Outer transparent shadow gutter: clicking outside the card collapses cleanly back to Orb/Tray.
+    // Outer transparent shadow gutter: `#token-meter-card` uses GPUI's native `on_mouse_down_out`
+    // so clicks strictly inside the 420x780 card hitbox can NEVER accidentally trigger gutter collapse.
     let on_gutter = Rc::clone(&actions.on_gutter_collapse);
+    let scrollbar_handle = state.card_scroll_handle.clone();
 
     div()
         .id("card-shadow-gutter")
@@ -1456,9 +1617,6 @@ pub fn render_card(state: CardRenderState<'_>, actions: CardActions) -> impl Int
         .flex()
         .items_center()
         .justify_center()
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            on_gutter(window, cx);
-        })
         .child(
             div()
                 .id("token-meter-card")
@@ -1493,17 +1651,29 @@ pub fn render_card(state: CardRenderState<'_>, actions: CardActions) -> impl Int
                     },
                 ])
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down_out(move |ev: &MouseDownEvent, window, cx| {
+                    if ev.button == MouseButton::Left {
+                        on_gutter(window, cx);
+                    }
+                })
                 .flex()
                 .flex_col()
-                // Scrollable middle area so expanded drawers & "Other models" never clip
+                // Unified scrollable middle area + sleek right-edge scrollbar indicator
                 .child(
                     div()
-                        .id("card-body-scroll")
+                        .relative()
                         .flex_1()
                         .min_h_0()
                         .w_full()
-                        .overflow_y_scroll()
-                        .child(body_content),
+                        .child(
+                            div()
+                                .id("card-body-scroll")
+                                .size_full()
+                                .overflow_y_scroll()
+                                .track_scroll(state.card_scroll_handle)
+                                .child(body_content),
+                        )
+                        .child(render_scrollbar_overlay(scrollbar_handle)),
                 )
                 // Clean pinned footer
                 .child(footer)
@@ -1569,4 +1739,24 @@ pub fn render_card(state: CardRenderState<'_>, actions: CardActions) -> impl Int
                     el.child(render_filter_popover(&state, &actions))
                 }),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_scrollbar_thumb;
+
+    #[test]
+    fn scrollbar_thumb_computes_visibility_and_travel_bounds() {
+        assert_eq!(compute_scrollbar_thumb(700.0, 0.0, 0.0), None);
+        assert_eq!(compute_scrollbar_thumb(700.0, 0.0, 0.5), None);
+
+        let (top0, h0) = compute_scrollbar_thumb(700.0, 0.0, 600.0).expect("scrollable");
+        let (top_mid, h_mid) = compute_scrollbar_thumb(700.0, -300.0, 600.0).expect("mid");
+        let (top_end, h_end) = compute_scrollbar_thumb(700.0, -600.0, 600.0).expect("end");
+
+        assert!((top0 - 10.0).abs() < 0.01);
+        assert!((h0 - h_mid).abs() < 0.01 && (h0 - h_end).abs() < 0.01);
+        assert!(top_mid > top0 && top_end > top_mid);
+        assert!((top_end + h_end - 690.0).abs() < 0.05);
+    }
 }

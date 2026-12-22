@@ -1,9 +1,10 @@
-use crate::model::{MetricMode, SpeedThresholds};
+use crate::model::{MetricMode, SpeedThresholds, ToolSource};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const CONFIG_SCHEMA_VERSION: u32 = 2;
+pub const CONFIG_SCHEMA_VERSION: u32 = 3;
 
 /// Cursor sync interval presets (in seconds). `0` means manual-only.
 pub const CURSOR_TTL_MANUAL: u64 = 0;
@@ -13,11 +14,16 @@ pub const CURSOR_TTL_1D: u64 = 86_400;
 pub const CURSOR_TTL_MIN_SECS: u64 = 300;
 pub const CURSOR_TTL_MAX_SECS: u64 = 604_800;
 
-/// Legacy v1 default Cursor TTL (7 minutes) migrated to 24h on v2 upgrade.
+/// Legacy v1 default Cursor TTL (7 minutes) migrated to 24h on v2+ upgrade.
 const LEGACY_CURSOR_TTL_DEFAULT: u64 = 420;
 
 fn legacy_config_version() -> u32 {
     1
+}
+
+/// Default enabled sources: core 4 ON; optional sources (`WorkBuddy`, `OpenCode`) opt-in OFF.
+pub fn default_enabled_sources() -> BTreeSet<ToolSource> {
+    ToolSource::CORE.into_iter().collect()
 }
 
 /// Sanitizes Cursor sync TTL: `0` stays `0` (manual-only); non-zero values clamp to `[5m, 7d]`.
@@ -46,6 +52,9 @@ pub struct AppConfig {
     pub fast_rate_refresh_secs: u64,
     /// Cursor CLI auto-sync interval in seconds (`0` = manual-only, default `86_400` = 24h).
     pub cursor_ttl_secs: u64,
+    /// Active telemetry sources (core 4 enabled by default; optional sources opt-in).
+    #[serde(default = "default_enabled_sources")]
+    pub enabled_sources: BTreeSet<ToolSource>,
 }
 
 impl Default for AppConfig {
@@ -62,6 +71,7 @@ impl Default for AppConfig {
             refresh_secs: 60,
             fast_rate_refresh_secs: 8,
             cursor_ttl_secs: CURSOR_TTL_1D,
+            enabled_sources: default_enabled_sources(),
         }
     }
 }
@@ -137,6 +147,18 @@ impl AppConfig {
         Self::load_from(&Self::config_path())
     }
 
+    pub fn is_source_enabled(&self, tool: ToolSource) -> bool {
+        self.enabled_sources.contains(&tool)
+    }
+
+    pub fn set_source_enabled(&mut self, tool: ToolSource, enabled: bool) {
+        if enabled {
+            self.enabled_sources.insert(tool);
+        } else {
+            self.enabled_sources.remove(&tool);
+        }
+    }
+
     pub fn load_from(path: &Path) -> Self {
         let Ok(raw) = fs::read_to_string(path) else {
             return Self::default();
@@ -144,9 +166,13 @@ impl AppConfig {
         match serde_json::from_str::<Self>(&raw) {
             Ok(mut cfg) => {
                 let mut migrated = false;
+                if cfg.config_version < 2 && cfg.cursor_ttl_secs == LEGACY_CURSOR_TTL_DEFAULT {
+                    cfg.cursor_ttl_secs = CURSOR_TTL_1D;
+                    migrated = true;
+                }
                 if cfg.config_version < CONFIG_SCHEMA_VERSION {
-                    if cfg.cursor_ttl_secs == LEGACY_CURSOR_TTL_DEFAULT {
-                        cfg.cursor_ttl_secs = CURSOR_TTL_1D;
+                    if cfg.enabled_sources.is_empty() {
+                        cfg.enabled_sources = default_enabled_sources();
                     }
                     cfg.config_version = CONFIG_SCHEMA_VERSION;
                     migrated = true;

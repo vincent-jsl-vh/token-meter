@@ -18,6 +18,8 @@ const ASSETS: &[(&str, &[u8])] = &[
     ("icons/agent_claude.svg", include_bytes!("../assets/icons/agent_claude.svg")),
     ("icons/agent_cursor.svg", include_bytes!("../assets/icons/agent_cursor.svg")),
     ("icons/agent_codex.svg", include_bytes!("../assets/icons/agent_codex.svg")),
+    ("icons/agent_workbuddy.svg", include_bytes!("../assets/icons/agent_workbuddy.svg")),
+    ("icons/agent_opencode.svg", include_bytes!("../assets/icons/agent_opencode.svg")),
     // Model providers
     ("icons/provider_google.svg", include_bytes!("../assets/icons/provider_google.svg")),
     ("icons/provider_deepseek.svg", include_bytes!("../assets/icons/provider_deepseek.svg")),

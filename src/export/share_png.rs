@@ -6,7 +6,7 @@
 //!   smooth base depth, dark inter-segment gaps, and a crisp 1px bright translucent rim around every wedge.
 //! - Centered bold total + date range rendered with OS-native system fonts (`Segoe UI` / `SF Pro` / `DejaVu`).
 //! - Top 5 model rows with dedicated crisp Agent brand vector icons (`Antigravity`, `Claude Code`,
-//!   `Cursor`, `Codex`) tinted in each row's exact `color_hex`, plus right-aligned colored progress bars.
+//!   `Cursor`, `Codex`, `WorkBuddy`, `OpenCode`) tinted in each row's exact `color_hex`, plus right-aligned colored progress bars.
 //! - Dashed `Other models` card with 3 fanned dark mini-cards and clean footer.
 
 use std::{
@@ -761,7 +761,8 @@ fn render_agent_badge_svg(
         r##"<rect x="{x:.1}" y="{y:.1}" width="{size:.1}" height="{size:.1}" rx="9" fill="url(#{grad_id})" stroke="#FFFFFF" stroke-opacity="0.24" stroke-width="1"/>"##
     );
 
-    // Dark obsidian glyph on porcelain-white/silver Codex tiles, crisp white glyph on colored tiles
+    // Dark obsidian glyph on light tiles (Codex white/silver, OpenCode amber-gold, pale accents);
+    // crisp white glyph on deeper saturated tiles.
     let glyph = if relative_luminance(color_hex) > 0.62 {
         "#14161B"
     } else {
@@ -821,6 +822,34 @@ fn render_agent_badge_svg(
             let _ = writeln!(
                 body,
                 r##"<path d="M12 6.8 17.2 9.8v5.8L12 12.6l-5.2 3V9.8L12 6.8Z" fill="{glyph}"/>"##
+            );
+        }
+        ToolSource::WorkBuddy => {
+            let _ = writeln!(
+                body,
+                r##"<path d="M3.6 7.4 7.1 17.6c.22.64 1.12.66 1.37.03l3.1-7.82a.46.46 0 0 1 .86 0l3.1 7.82c.25.63 1.15.61 1.37-.03l3.5-10.2" fill="none" stroke="{glyph}" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>"##
+            );
+            let _ = writeln!(
+                body,
+                r##"<path d="M12 2.8 13.3 5.1 12 6.8 10.7 5.1 12 2.8Z" fill="{glyph}"/>"##
+            );
+        }
+        ToolSource::OpenCode => {
+            let _ = writeln!(
+                body,
+                r##"<rect x="2.8" y="4.2" width="18.4" height="15.6" rx="3.4" fill="none" stroke="{glyph}" stroke-width="1.85"/>"##
+            );
+            let _ = writeln!(
+                body,
+                r##"<path d="M8.8 9.2 6.1 12l2.7 2.8" fill="none" stroke="{glyph}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"##
+            );
+            let _ = writeln!(
+                body,
+                r##"<path d="M15.2 9.2 17.9 12l-2.7 2.8" fill="none" stroke="{glyph}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"##
+            );
+            let _ = writeln!(
+                body,
+                r##"<path d="m13.1 8.6-2.2 6.8" fill="none" stroke="{glyph}" stroke-width="1.8" stroke-linecap="round"/>"##
             );
         }
     }
@@ -1082,5 +1111,96 @@ mod tests {
         assert_eq!(w, 840);
         assert!(h >= 1450);
         assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+    }
+
+    #[test]
+    fn renders_workbuddy_and_opencode_domestic_models_share_png() {
+        let mut snap = DashboardSnapshot::default();
+        snap.total_tokens = 186_400_000;
+        snap.display_start_date = NaiveDate::from_ymd_opt(2026, 11, 1);
+        snap.display_end_date = NaiveDate::from_ymd_opt(2026, 12, 22);
+        snap.top_models = vec![
+            ModelRow {
+                model_id: "workbuddy:deepseek-v4.1-flash".into(),
+                display_name: "DeepSeek V4.1 Flash".into(),
+                provider: Provider::DeepSeek,
+                primary_tool: ToolSource::WorkBuddy,
+                subtitle: "WorkBuddy · DeepSeek".into(),
+                color_hex: 0x7C6CF6,
+                tokens: 78_200_000,
+                percentage: 42.0,
+                breakdown: TokenBreakdown::ZERO,
+                tool_shares: vec![],
+                raw_models: vec![],
+            },
+            ModelRow {
+                model_id: "workbuddy:hunyuan-4".into(),
+                display_name: "Hunyuan 4".into(),
+                provider: Provider::Hunyuan,
+                primary_tool: ToolSource::WorkBuddy,
+                subtitle: "WorkBuddy · Hunyuan".into(),
+                color_hex: 0x988BFF,
+                tokens: 46_500_000,
+                percentage: 24.9,
+                breakdown: TokenBreakdown::ZERO,
+                tool_shares: vec![],
+                raw_models: vec![],
+            },
+            ModelRow {
+                model_id: "opencode:qwen-3-coder".into(),
+                display_name: "Qwen 3 Coder".into(),
+                provider: Provider::Qwen,
+                primary_tool: ToolSource::OpenCode,
+                subtitle: "OpenCode · Qwen".into(),
+                color_hex: 0xF0C35E,
+                tokens: 31_400_000,
+                percentage: 16.8,
+                breakdown: TokenBreakdown::ZERO,
+                tool_shares: vec![],
+                raw_models: vec![],
+            },
+            ModelRow {
+                model_id: "opencode:glm-5".into(),
+                display_name: "GLM 5".into(),
+                provider: Provider::Glm,
+                primary_tool: ToolSource::OpenCode,
+                subtitle: "OpenCode · GLM".into(),
+                color_hex: 0xF6D686,
+                tokens: 18_300_000,
+                percentage: 9.8,
+                breakdown: TokenBreakdown::ZERO,
+                tool_shares: vec![],
+                raw_models: vec![],
+            },
+            ModelRow {
+                model_id: "workbuddy:kimi-k2".into(),
+                display_name: "Kimi K2".into(),
+                provider: Provider::Kimi,
+                primary_tool: ToolSource::WorkBuddy,
+                subtitle: "WorkBuddy · Kimi".into(),
+                color_hex: 0x6656E5,
+                tokens: 12_000_000,
+                percentage: 6.4,
+                breakdown: TokenBreakdown::ZERO,
+                tool_shares: vec![],
+                raw_models: vec![],
+            },
+        ];
+        let (w, h, rgba, png) =
+            render_share_card_png(&snap).expect("workbuddy + opencode share png");
+        assert_eq!(w, 840);
+        assert!(h >= 1200 && h <= 1650);
+        assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        // Verify both Indigo-Violet (WorkBuddy) and Amber-Gold (OpenCode) pixels are rendered
+        let indigo_px = rgba
+            .chunks_exact(4)
+            .filter(|p| p[3] > 200 && p[2] > 200 && p[0] > 90 && p[0] < 180 && p[1] < 160)
+            .count();
+        let gold_px = rgba
+            .chunks_exact(4)
+            .filter(|p| p[3] > 200 && p[0] > 210 && p[1] > 165 && p[2] < 150)
+            .count();
+        assert!(indigo_px > 2_000, "expected WorkBuddy indigo pixels, got {indigo_px}");
+        assert!(gold_px > 1_000, "expected OpenCode amber-gold pixels, got {gold_px}");
     }
 }

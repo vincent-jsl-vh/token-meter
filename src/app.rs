@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use chrono::Local;
 use gpui::{
     AnyWindowHandle, Bounds, Context, FocusHandle, IntoElement, KeyDownEvent, ParentElement,
-    Pixels, Render, Styled, Window, div, prelude::*,
+    Pixels, Render, ScrollHandle, Styled, Window, div, point, prelude::*, px,
 };
 
 use crate::config::AppConfig;
@@ -15,7 +15,8 @@ use crate::data::DataEngine;
 use crate::data::cursor::{backfill_next_cursor_month_blocking, fetch_cursor_blocking};
 use crate::export::{export_share_png, export_share_png_to};
 use crate::model::{
-    DashboardSnapshot, DateRange, QueryFilter, RateSnapshot, SpeedTier, format_rate_compact,
+    DashboardSnapshot, DateRange, QueryFilter, RateSnapshot, SpeedTier, ToolSource,
+    format_rate_compact,
 };
 use crate::platform::{
     CARD_WINDOW_H, CARD_WINDOW_W, ORB_WINDOW_H, ORB_WINDOW_W, TrayCommand, TrayHandle, TrayState,
@@ -38,6 +39,9 @@ pub struct LaunchOptions {
     pub export_share_path: Option<PathBuf>,
     pub demo_tier: Option<SpeedTier>,
     pub demo_phase: Option<f32>,
+    /// Optional in-memory source overrides (never written to `config.json` automatically).
+    pub enable_sources: Vec<ToolSource>,
+    pub initial_tool_filter: Option<ToolSource>,
 }
 
 fn parse_demo_tier(val: &str) -> Option<SpeedTier> {
@@ -92,6 +96,20 @@ impl LaunchOptions {
                         opts.demo_phase = p.parse::<f32>().ok();
                     }
                 }
+                "--enable-source" => {
+                    if let Some(s) = args.next()
+                        && let Some(tool) = ToolSource::from_slug(&s)
+                    {
+                        opts.enable_sources.push(tool);
+                    }
+                }
+                "--tool-filter" => {
+                    if let Some(s) = args.next()
+                        && let Some(tool) = ToolSource::from_slug(&s)
+                    {
+                        opts.initial_tool_filter = Some(tool);
+                    }
+                }
                 _ => {}
             }
         }
@@ -140,6 +158,8 @@ pub struct TokenMeterApp {
 
     gauge_bounds_cell: Rc<Cell<Bounds<Pixels>>>,
     chart_bounds_cell: Rc<Cell<Bounds<Pixels>>>,
+    card_scroll_handle: ScrollHandle,
+    filter_scroll_handle: ScrollHandle,
 }
 
 impl TokenMeterApp {
@@ -153,9 +173,14 @@ impl TokenMeterApp {
         // Sync autostart toggle state with actual OS autostart registration (default OFF).
         config.autostart = is_autostart_enabled();
 
+        // Apply optional in-memory CLI source overrides without writing them to config.json.
+        for &src in &launch.enable_sources {
+            config.set_source_enabled(src, true);
+        }
+
         let query = QueryFilter {
             date_range: DateRange::AllTime,
-            tool_filter: None,
+            tool_filter: launch.initial_tool_filter,
             metric_mode: config.metric_mode,
         };
 
@@ -243,6 +268,8 @@ impl TokenMeterApp {
             toast_until: None,
             gauge_bounds_cell: Rc::new(Cell::new(Bounds::default())),
             chart_bounds_cell: Rc::new(Cell::new(Bounds::default())),
+            card_scroll_handle: ScrollHandle::new(),
+            filter_scroll_handle: ScrollHandle::new(),
         };
 
         app.spawn_background_loops(cx);
@@ -598,6 +625,58 @@ impl TokenMeterApp {
         self.trigger_cursor_refresh_async(true, cx);
     }
 
+    /// Toggles a telemetry source ON/OFF live, persists `config.json` (unless ephemeral CLI override),
+    /// and asynchronously parses or clears that source's events in `DataEngine`.
+    fn set_source_enabled(&mut self, tool: ToolSource, enabled: bool, cx: &mut Context<Self>) {
+        self.config.set_source_enabled(tool, enabled);
+        if self.launch.enable_sources.is_empty() {
+            let _ = self.config.save();
+        }
+        if !enabled && self.query.tool_filter == Some(tool) {
+            self.query.tool_filter = None;
+        }
+
+        let engine = Arc::clone(&self.engine);
+        let query = self.query;
+        self.refreshing = true;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut guard = engine.lock().ok()?;
+                    let _ = guard.set_source_enabled(tool, enabled);
+                    guard.save_cache();
+                    let needs_cursor =
+                        tool == ToolSource::Cursor && enabled && guard.needs_cursor_refresh();
+                    let needs_backfill =
+                        tool == ToolSource::Cursor && enabled && guard.needs_cursor_backfill();
+                    Some((guard.query(&query), needs_cursor, needs_backfill))
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.refreshing = false;
+                if let Some((snap, needs_cursor, needs_backfill)) = result {
+                    this.snapshot = snap;
+                    this.hovered_segment = None;
+                    this.hovered_trend_day = None;
+                    this.sync_tray();
+                    let verb = if enabled { "已启用" } else { "已停用" };
+                    this.show_toast(format!("{verb} {}", tool.display_name()), cx);
+                    if needs_cursor {
+                        this.trigger_cursor_refresh_async(false, cx);
+                    } else if needs_backfill {
+                        this.trigger_cursor_backfill_async(cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Updates Cursor auto-sync interval live, persists `config.json`, and refreshes status health.
     fn set_cursor_ttl_secs(&mut self, ttl_secs: u64, cx: &mut Context<Self>) {
         let sanitized = crate::config::sanitize_cursor_ttl_secs(ttl_secs);
@@ -676,6 +755,7 @@ impl TokenMeterApp {
             self.snapshot = guard.query(&self.query);
             self.hovered_segment = None;
             self.hovered_trend_day = None;
+            self.card_scroll_handle.set_offset(point(px(0.0), px(0.0)));
             self.sync_tray();
             cx.notify();
         }
@@ -765,6 +845,7 @@ impl TokenMeterApp {
         self.hovered_total = false;
         self.hovered_trend_day = None;
         self.card_opened_at = None;
+        self.card_scroll_handle.set_offset(point(px(0.0), px(0.0)));
 
         let show_orb = self.config.show_orb;
         let saved_orb = self.orb_pos;
@@ -949,6 +1030,7 @@ impl TokenMeterApp {
         let this_apply = cx.entity().downgrade();
         let this_reset = cx.entity().downgrade();
         let this_tool = cx.entity().downgrade();
+        let this_toggle_src = cx.entity().downgrade();
         let this_metric = cx.entity().downgrade();
         let this_pin = cx.entity().downgrade();
         let this_orb = cx.entity().downgrade();
@@ -968,6 +1050,7 @@ impl TokenMeterApp {
                     };
                     this.hovered_segment = None;
                     this.hovered_trend_day = None;
+                    this.card_scroll_handle.set_offset(point(px(0.0), px(0.0)));
                     cx.notify();
                 });
             }),
@@ -1025,7 +1108,30 @@ impl TokenMeterApp {
             on_toggle_other: Rc::new(move |_, cx| {
                 let _ = this_other.update(cx, |this, cx| {
                     this.other_expanded = !this.other_expanded;
-                    cx.notify();
+                    if this.other_expanded {
+                        cx.notify();
+                        // Defer one frame so GPUI prepaint recomputes `max_offset().y`, then scroll
+                        // down smoothly so 5-6 expanded Other models rows appear immediately in view.
+                        let bg = cx.background_executor().clone();
+                        cx.spawn(async move |this, cx| {
+                            bg.timer(Duration::from_millis(24)).await;
+                            let _ = this.update(cx, |this, cx| {
+                                if this.other_expanded {
+                                    let max_y = f32::from(this.card_scroll_handle.max_offset().y);
+                                    if max_y > 1.0 {
+                                        let target = 260.0_f32.min(max_y);
+                                        this.card_scroll_handle
+                                            .set_offset(point(px(0.0), px(-target)));
+                                        cx.notify();
+                                    }
+                                }
+                            });
+                        })
+                        .detach();
+                    } else {
+                        this.card_scroll_handle.set_offset(point(px(0.0), px(0.0)));
+                        cx.notify();
+                    }
                 });
             }),
             on_toggle_date_picker: Rc::new(move |_, cx| {
@@ -1092,6 +1198,11 @@ impl TokenMeterApp {
                 let _ = this_tool.update(cx, |this, cx| {
                     this.query.tool_filter = tool;
                     this.requery_snapshot(cx);
+                });
+            }),
+            on_toggle_source_enabled: Rc::new(move |tool, enabled, _, cx| {
+                let _ = this_toggle_src.update(cx, |this, cx| {
+                    this.set_source_enabled(tool, enabled, cx);
                 });
             }),
             on_select_metric_mode: Rc::new(move |mode, _, cx| {
@@ -1272,6 +1383,8 @@ impl Render for TokenMeterApp {
             today,
             gauge_bounds_cell: Rc::clone(&self.gauge_bounds_cell),
             chart_bounds_cell: Rc::clone(&self.chart_bounds_cell),
+            card_scroll_handle: &self.card_scroll_handle,
+            filter_scroll_handle: &self.filter_scroll_handle,
         };
 
         div()

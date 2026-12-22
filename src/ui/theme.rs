@@ -151,6 +151,12 @@ pub fn provider_badge_style(provider: Provider) -> (u32, u32, u32, Rgba) {
         Provider::OpenAI => (0xECEFF4, 0xCFD6E2, 0x16181F, rgba(0xffffff44)),
         Provider::Anthropic => (0xEE9874, 0xD47452, 0xFFFFFF, rgba(0xffffff24)),
         Provider::Cursor => (0x4CE2C0, 0x2AB899, 0xFFFFFF, rgba(0xffffff26)),
+        Provider::Hunyuan => (0x5B9BFF, 0x3D7AE0, 0xFFFFFF, rgba(0xffffff22)),
+        Provider::Qwen => (0x8B7CFF, 0x6758E5, 0xFFFFFF, rgba(0xffffff22)),
+        Provider::Glm => (0x58B4FF, 0x3992E0, 0xFFFFFF, rgba(0xffffff22)),
+        Provider::Kimi => (0x4CD9C0, 0x2DB69E, 0xFFFFFF, rgba(0xffffff22)),
+        Provider::MiniMax => (0xF28A72, 0xD46850, 0xFFFFFF, rgba(0xffffff22)),
+        Provider::Doubao => (0x62C8FF, 0x3EA6E6, 0xFFFFFF, rgba(0xffffff22)),
         Provider::Other => (0x2A2C33, 0x1E2026, 0xD8DCE4, rgba(0xffffff1a)),
     }
 }

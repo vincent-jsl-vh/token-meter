@@ -1,4 +1,5 @@
 use crate::data::claude::ClaudeRecord;
+use crate::data::workbuddy::WorkBuddyRecord;
 use crate::model::{TokenBreakdown, ToolSource, UsageEvent};
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
@@ -84,6 +85,12 @@ impl CompactEvent {
         c
     }
 
+    pub fn from_workbuddy(rec: &WorkBuddyRecord) -> Self {
+        let mut c = Self::from_usage(&rec.event);
+        c.k = rec.dedup_key.clone();
+        c
+    }
+
     pub fn to_usage(&self, tool: ToolSource) -> Option<UsageEvent> {
         let timestamp = DateTime::<Utc>::from_timestamp_millis(self.ts)?;
         let local_date = NaiveDate::from_num_days_from_ce_opt(self.d)?;
@@ -101,6 +108,14 @@ impl CompactEvent {
         Some(ClaudeRecord {
             dedup_key: self.k.clone(),
             has_stop_reason: self.sr,
+            event,
+        })
+    }
+
+    pub fn to_workbuddy(&self) -> Option<WorkBuddyRecord> {
+        let event = self.to_usage(ToolSource::WorkBuddy)?;
+        Some(WorkBuddyRecord {
+            dedup_key: self.k.clone(),
             event,
         })
     }

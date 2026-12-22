@@ -5,18 +5,21 @@ pub mod claude;
 pub mod codex;
 pub mod cursor;
 pub mod normalize;
+pub mod opencode;
+pub mod workbuddy;
 
 use crate::config::{AppConfig, sanitize_cursor_ttl_secs};
 use crate::data::cache::{CachedFileEntry, CompactEvent, FileFingerprint, IndexCache};
 use crate::data::claude::ClaudeRecord;
 use crate::data::cursor::CursorFetchResult;
+use crate::data::workbuddy::WorkBuddyRecord;
 use crate::model::{
     DashboardSnapshot, MetricMode, QueryFilter, RateSnapshot, RefreshSummary, SourceHealth,
     SourceStatus, SpeedThresholds, ToolSource, UsageEvent,
 };
 use chrono::{DateTime, Local, Utc};
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime};
@@ -49,13 +52,15 @@ pub fn home_dir() -> Option<PathBuf> {
     }
 }
 
-/// Configurable filesystem roots for the 3 local log sources + cache paths (overrideable in tests).
+/// Configurable filesystem roots for all local log sources + cache paths (overrideable in tests).
 #[derive(Debug, Clone)]
 pub struct DataPaths {
     pub antigravity_root: Option<PathBuf>,
     pub claude_root: Option<PathBuf>,
     pub codex_root: Option<PathBuf>,
     pub codex_config_model: Option<String>,
+    pub workbuddy_roots: Vec<PathBuf>,
+    pub opencode_roots: Vec<PathBuf>,
     pub index_cache_path: PathBuf,
     pub cursor_cache_path: PathBuf,
 }
@@ -67,22 +72,26 @@ impl DataPaths {
             claude_root: claude::default_root(),
             codex_root: codex::default_root(),
             codex_config_model: codex::read_default_config_model(),
+            workbuddy_roots: workbuddy::default_roots(),
+            opencode_roots: opencode::default_roots(),
             index_cache_path: AppConfig::index_cache_path(),
             cursor_cache_path: AppConfig::cursor_cache_path(),
         }
     }
 }
 
-/// Core stateful telemetry engine combining fast incremental JSONL indexing, global Claude
-/// streaming deduplication, async-friendly Cursor caching, aggregation, and 5-minute live rate.
+/// Core stateful telemetry engine combining fast incremental JSONL/JSON indexing, global
+/// deduplication, async-friendly Cursor caching, optional source toggles, aggregation, and
+/// 5-minute live rate.
 pub struct DataEngine {
     paths: DataPaths,
     thresholds: SpeedThresholds,
     cursor_ttl_secs: u64,
+    enabled_sources: BTreeSet<ToolSource>,
     cache: IndexCache,
-    /// Flat combined local events (Antigravity + globally-deduped Claude Code + Codex).
+    /// Flat combined local events across all currently-enabled local tools.
     local_events: Vec<UsageEvent>,
-    /// Cached Cursor events loaded from disk or background CLI fetch.
+    /// Cached Cursor events loaded from disk or background CLI fetch (empty when Cursor disabled).
     cursor_events: Vec<UsageEvent>,
     cursor_last_fetch: Option<DateTime<Utc>>,
     cursor_backfill_progress: Option<(usize, usize)>,
@@ -91,46 +100,84 @@ pub struct DataEngine {
 }
 
 impl DataEngine {
-    /// Creates a new `DataEngine`, immediately hydrating from `%APPDATA%\token-meter\index_cache.json`
-    /// and `%APPDATA%\token-meter\cursor_cache.json` without blocking on network or CLI calls.
+    /// Creates a new `DataEngine`, immediately hydrating from disk caches without blocking on
+    /// network or CLI calls.
     pub fn new(config: AppConfig) -> Self {
         Self::with_paths(config, DataPaths::from_environment())
     }
 
     pub fn with_paths(config: AppConfig, paths: DataPaths) -> Self {
         let cursor_ttl_secs = sanitize_cursor_ttl_secs(config.cursor_ttl_secs);
+        let enabled_sources = config.enabled_sources.clone();
         let cache = IndexCache::load(&paths.index_cache_path);
-        let cursor_cached = cursor::load_cached_result(&paths.cursor_cache_path, cursor_ttl_secs);
-        let cursor_last_fetch = cursor_cached.status.last_updated;
-        let cursor_backfill_progress = cursor_cached.backfill_progress;
+
+        let cursor_enabled = enabled_sources.contains(&ToolSource::Cursor);
+        let (cursor_events, cursor_last_fetch, cursor_backfill_progress, cursor_status) =
+            if cursor_enabled {
+                let c = cursor::load_cached_result(&paths.cursor_cache_path, cursor_ttl_secs);
+                (c.events, c.status.last_updated, c.backfill_progress, c.status)
+            } else {
+                let detected =
+                    paths.cursor_cache_path.is_file() || cursor::is_cli_available();
+                (
+                    Vec::new(),
+                    None,
+                    None,
+                    SourceStatus {
+                        tool: ToolSource::Cursor,
+                        health: SourceHealth::Unavailable,
+                        message: None,
+                        event_count: 0,
+                        file_count: 0,
+                        last_updated: None,
+                        enabled: false,
+                        detected,
+                    },
+                )
+            };
 
         let mut source_status = HashMap::new();
         for tool in [
             ToolSource::Antigravity,
             ToolSource::ClaudeCode,
             ToolSource::Codex,
+            ToolSource::WorkBuddy,
+            ToolSource::OpenCode,
         ] {
+            let enabled = enabled_sources.contains(&tool);
+            let detected = detect_local_source_present(&paths, tool);
             source_status.insert(
                 tool,
                 SourceStatus {
                     tool,
-                    health: SourceHealth::Stale,
-                    message: Some("Pending initial scan".to_string()),
+                    health: if enabled {
+                        SourceHealth::Stale
+                    } else {
+                        SourceHealth::Unavailable
+                    },
+                    message: if enabled {
+                        Some("Pending initial scan".to_string())
+                    } else {
+                        None
+                    },
                     event_count: 0,
                     file_count: 0,
                     last_updated: None,
+                    enabled,
+                    detected,
                 },
             );
         }
-        source_status.insert(ToolSource::Cursor, cursor_cached.status);
+        source_status.insert(ToolSource::Cursor, cursor_status);
 
         let mut engine = Self {
             paths,
             thresholds: config.speed_thresholds.sanitized(),
             cursor_ttl_secs,
+            enabled_sources,
             cache,
             local_events: Vec::new(),
-            cursor_events: cursor_cached.events,
+            cursor_events,
             cursor_last_fetch,
             cursor_backfill_progress,
             source_status,
@@ -142,6 +189,84 @@ impl DataEngine {
 
     pub fn cursor_cache_path(&self) -> &Path {
         &self.paths.cursor_cache_path
+    }
+
+    pub fn is_source_enabled(&self, tool: ToolSource) -> bool {
+        self.enabled_sources.contains(&tool)
+    }
+
+    pub fn enabled_sources(&self) -> &BTreeSet<ToolSource> {
+        &self.enabled_sources
+    }
+
+    /// Detects whether local logs or CLI cache are present on this machine for `tool`.
+    pub fn detect_source_present(&self, tool: ToolSource) -> bool {
+        if tool == ToolSource::Cursor {
+            self.paths.cursor_cache_path.is_file() || cursor::is_cli_available()
+        } else {
+            detect_local_source_present(&self.paths, tool)
+        }
+    }
+
+    /// Enables or disables a telemetry source live. Turning a local source ON immediately scans
+    /// its files incrementally; turning any source OFF immediately removes its events from queries.
+    pub fn set_source_enabled(&mut self, tool: ToolSource, enabled: bool) -> RefreshSummary {
+        let changed = if enabled {
+            self.enabled_sources.insert(tool)
+        } else {
+            self.enabled_sources.remove(&tool)
+        };
+
+        if tool == ToolSource::Cursor {
+            if enabled {
+                let c = cursor::load_cached_result(
+                    &self.paths.cursor_cache_path,
+                    self.cursor_ttl_secs,
+                );
+                self.cursor_events = c.events;
+                self.cursor_last_fetch = c.status.last_updated;
+                self.cursor_backfill_progress = c.backfill_progress;
+                self.source_status.insert(ToolSource::Cursor, c.status);
+            } else {
+                self.cursor_events.clear();
+                self.cursor_last_fetch = None;
+                self.cursor_backfill_progress = None;
+                let detected = self.detect_source_present(ToolSource::Cursor);
+                self.source_status.insert(
+                    ToolSource::Cursor,
+                    SourceStatus {
+                        tool: ToolSource::Cursor,
+                        health: SourceHealth::Unavailable,
+                        message: None,
+                        event_count: 0,
+                        file_count: 0,
+                        last_updated: None,
+                        enabled: false,
+                        detected,
+                    },
+                );
+            }
+            return RefreshSummary {
+                files_scanned: 0,
+                files_reparsed: 0,
+                total_events: self.local_events.len() + self.cursor_events.len(),
+                elapsed_ms: 0,
+            };
+        }
+
+        if enabled && changed {
+            return self.refresh_local_full();
+        }
+
+        self.rebuild_local_events_from_cache();
+        let now = Utc::now();
+        self.update_local_source_statuses(&HashMap::new(), now);
+        RefreshSummary {
+            files_scanned: 0,
+            files_reparsed: 0,
+            total_events: self.local_events.len() + self.cursor_events.len(),
+            elapsed_ms: 0,
+        }
     }
 
     pub fn set_speed_thresholds(&mut self, thresholds: SpeedThresholds) {
@@ -167,42 +292,31 @@ impl DataEngine {
         }
     }
 
-    /// Performs a full incremental scan across Antigravity, Claude Code, and Codex.
+    /// Performs a full incremental scan across all currently-enabled local sources.
     /// Files whose `(mtime, size)` match the cache are skipped without disk reads; modified or
     /// newly discovered files are parsed in parallel via `rayon`.
     pub fn refresh_local_full(&mut self) -> RefreshSummary {
         let started = Instant::now();
         let now = Utc::now();
 
-        let ag_files = self
-            .paths
-            .antigravity_root
-            .as_deref()
-            .map(antigravity::discover_files)
-            .unwrap_or_default();
-        let cl_files = self
-            .paths
-            .claude_root
-            .as_deref()
-            .map(claude::discover_files)
-            .unwrap_or_default();
-        let cx_files = self
-            .paths
-            .codex_root
-            .as_deref()
-            .map(codex::discover_files)
-            .unwrap_or_default();
+        let local_tools = [
+            ToolSource::Antigravity,
+            ToolSource::ClaudeCode,
+            ToolSource::Codex,
+            ToolSource::WorkBuddy,
+            ToolSource::OpenCode,
+        ];
 
-        let mut discovered: Vec<(ToolSource, PathBuf, FileFingerprint)> =
-            Vec::with_capacity(ag_files.len() + cl_files.len() + cx_files.len());
+        let mut discovered: Vec<(ToolSource, PathBuf, FileFingerprint)> = Vec::new();
         let mut live_keys: HashSet<String> = HashSet::new();
+        let mut scanned_tools: HashSet<ToolSource> = HashSet::new();
 
-        for (tool, files) in [
-            (ToolSource::Antigravity, ag_files),
-            (ToolSource::ClaudeCode, cl_files),
-            (ToolSource::Codex, cx_files),
-        ] {
-            for p in files {
+        for tool in local_tools {
+            if !self.is_source_enabled(tool) {
+                continue;
+            }
+            scanned_tools.insert(tool);
+            for p in discover_local_files(&self.paths, tool) {
                 if let Some(fp) = FileFingerprint::from_path(&p) {
                     let key = path_cache_key(&p);
                     live_keys.insert(key);
@@ -213,9 +327,12 @@ impl DataEngine {
 
         let files_scanned = discovered.len();
 
-        // Remove deleted files from cache.
+        // Remove deleted files only for tools scanned during this pass (preserve cached entries
+        // of disabled tools so re-enabling them later is instant).
         let before_len = self.cache.entries.len();
-        self.cache.entries.retain(|k, _| live_keys.contains(k));
+        self.cache
+            .entries
+            .retain(|k, entry| !scanned_tools.contains(&entry.tool) || live_keys.contains(k));
         let removed_any = self.cache.entries.len() != before_len;
 
         // Collect only stale or unseen files to reparse in parallel.
@@ -257,41 +374,11 @@ impl DataEngine {
             self.rebuild_local_events_from_cache();
         }
 
-        // Update per-tool health statuses accurately.
         let mut file_counts: HashMap<ToolSource, usize> = HashMap::new();
         for (tool, _, _) in &discovered {
             *file_counts.entry(*tool).or_insert(0) += 1;
         }
-        let mut event_counts: HashMap<ToolSource, u64> = HashMap::new();
-        for ev in &self.local_events {
-            *event_counts.entry(ev.tool).or_insert(0) += 1;
-        }
-
-        for (tool, root_opt) in [
-            (ToolSource::Antigravity, &self.paths.antigravity_root),
-            (ToolSource::ClaudeCode, &self.paths.claude_root),
-            (ToolSource::Codex, &self.paths.codex_root),
-        ] {
-            let root_exists = root_opt.as_deref().is_some_and(Path::exists);
-            let f_count = file_counts.get(&tool).copied().unwrap_or(0);
-            let e_count = event_counts.get(&tool).copied().unwrap_or(0);
-            let (health, msg) = if !root_exists {
-                (SourceHealth::Unavailable, Some("Log directory not found".to_string()))
-            } else {
-                (SourceHealth::Ok, None)
-            };
-            self.source_status.insert(
-                tool,
-                SourceStatus {
-                    tool,
-                    health,
-                    message: msg,
-                    event_count: e_count,
-                    file_count: f_count,
-                    last_updated: Some(now),
-                },
-            );
-        }
+        self.update_local_source_statuses(&file_counts, now);
 
         if files_reparsed > 0 || removed_any {
             self.cache_dirty.store(true, Ordering::Relaxed);
@@ -306,9 +393,77 @@ impl DataEngine {
         }
     }
 
-    /// Fast hot-path pass for the live orb rate: inspects only local files modified within the
-    /// last `lookback_mins` minutes (e.g., 10 min) and reparses only those whose `(mtime, size)`
-    /// actually changed. Takes a few milliseconds.
+    fn update_local_source_statuses(
+        &mut self,
+        file_counts: &HashMap<ToolSource, usize>,
+        now: DateTime<Utc>,
+    ) {
+        let mut event_counts: HashMap<ToolSource, u64> = HashMap::new();
+        for ev in &self.local_events {
+            *event_counts.entry(ev.tool).or_insert(0) += 1;
+        }
+
+        for tool in [
+            ToolSource::Antigravity,
+            ToolSource::ClaudeCode,
+            ToolSource::Codex,
+            ToolSource::WorkBuddy,
+            ToolSource::OpenCode,
+        ] {
+            let enabled = self.is_source_enabled(tool);
+            let f_count = if enabled {
+                file_counts.get(&tool).copied().unwrap_or_else(|| {
+                    self.cache
+                        .entries
+                        .values()
+                        .filter(|e| e.tool == tool)
+                        .count()
+                })
+            } else {
+                0
+            };
+            let e_count = if enabled {
+                event_counts.get(&tool).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            let detected = if f_count > 0 {
+                true
+            } else {
+                detect_local_source_present(&self.paths, tool)
+            };
+
+            let (health, msg, last_updated) = if !enabled {
+                (SourceHealth::Unavailable, None, None)
+            } else if !detected && f_count == 0 {
+                (
+                    SourceHealth::Unavailable,
+                    Some("Log directory not found".to_string()),
+                    Some(now),
+                )
+            } else {
+                (SourceHealth::Ok, None, Some(now))
+            };
+
+            self.source_status.insert(
+                tool,
+                SourceStatus {
+                    tool,
+                    health,
+                    message: msg,
+                    event_count: e_count,
+                    file_count: f_count,
+                    last_updated,
+                    enabled,
+                    detected,
+                },
+            );
+        }
+    }
+
+    /// Fast hot-path pass for the live orb rate: inspects only enabled local files modified
+    /// within the last `lookback_mins` minutes (e.g., 10 min) and reparses only those whose
+    /// `(mtime, size)` actually changed. Takes a few milliseconds.
     pub fn refresh_recent(&mut self, lookback_mins: u64) -> RateSnapshot {
         self.refresh_recent_for_mode(lookback_mins, MetricMode::IncludeCache)
     }
@@ -323,33 +478,17 @@ impl DataEngine {
             .unwrap_or(SystemTime::UNIX_EPOCH);
 
         let mut candidates: Vec<(ToolSource, PathBuf, String, FileFingerprint)> = Vec::new();
-        for (tool, files) in [
-            (
-                ToolSource::Antigravity,
-                self.paths
-                    .antigravity_root
-                    .as_deref()
-                    .map(antigravity::discover_files)
-                    .unwrap_or_default(),
-            ),
-            (
-                ToolSource::ClaudeCode,
-                self.paths
-                    .claude_root
-                    .as_deref()
-                    .map(claude::discover_files)
-                    .unwrap_or_default(),
-            ),
-            (
-                ToolSource::Codex,
-                self.paths
-                    .codex_root
-                    .as_deref()
-                    .map(codex::discover_files)
-                    .unwrap_or_default(),
-            ),
+        for tool in [
+            ToolSource::Antigravity,
+            ToolSource::ClaudeCode,
+            ToolSource::Codex,
+            ToolSource::WorkBuddy,
+            ToolSource::OpenCode,
         ] {
-            for p in files {
+            if !self.is_source_enabled(tool) {
+                continue;
+            }
+            for p in discover_local_files(&self.paths, tool) {
                 let Ok(meta) = std::fs::metadata(&p) else {
                     continue;
                 };
@@ -396,8 +535,12 @@ impl DataEngine {
                     ToolSource::Antigravity,
                     ToolSource::ClaudeCode,
                     ToolSource::Codex,
+                    ToolSource::WorkBuddy,
+                    ToolSource::OpenCode,
                 ] {
-                    if let Some(st) = self.source_status.get_mut(&tool) {
+                    if self.is_source_enabled(tool)
+                        && let Some(st) = self.source_status.get_mut(&tool)
+                    {
                         st.last_updated = Some(now);
                     }
                 }
@@ -407,10 +550,10 @@ impl DataEngine {
         self.current_rate(metric_mode)
     }
 
-    /// Returns `true` when the Cursor TTL has expired and a background fetch should run.
-    /// Returns `false` unconditionally when `cursor_ttl_secs == 0` (manual-only mode).
+    /// Returns `true` when Cursor is enabled and the Cursor TTL has expired.
+    /// Returns `false` unconditionally when Cursor is disabled or `cursor_ttl_secs == 0`.
     pub fn needs_cursor_refresh(&self) -> bool {
-        if self.cursor_ttl_secs == 0 {
+        if !self.is_source_enabled(ToolSource::Cursor) || self.cursor_ttl_secs == 0 {
             return false;
         }
         match self.cursor_last_fetch {
@@ -423,19 +566,32 @@ impl DataEngine {
     }
 
     /// Returns `Some((done_months, total_months))` while one-time per-day Cursor backfill is
-    /// still in progress, or `None` once complete (or before initial Cursor sync).
+    /// still in progress, or `None` once complete (or when Cursor is disabled).
     pub fn cursor_backfill_progress(&self) -> Option<(usize, usize)> {
+        if !self.is_source_enabled(ToolSource::Cursor) {
+            return None;
+        }
         self.cursor_backfill_progress
     }
 
-    /// Returns `true` when completed past Cursor months remain to be backfilled per day.
+    /// Returns `true` when Cursor is enabled and completed past months still need daily backfill.
     pub fn needs_cursor_backfill(&self) -> bool {
-        self.cursor_backfill_progress.is_some()
+        self.is_source_enabled(ToolSource::Cursor) && self.cursor_backfill_progress.is_some()
     }
 
     /// Applies the result of a lock-free background `cursor::fetch_cursor_blocking(...)` or
     /// `cursor::backfill_next_cursor_month_blocking(...)` call.
-    pub fn apply_cursor_result(&mut self, result: CursorFetchResult) {
+    pub fn apply_cursor_result(&mut self, mut result: CursorFetchResult) {
+        if !self.is_source_enabled(ToolSource::Cursor) {
+            self.cursor_events.clear();
+            self.cursor_backfill_progress = None;
+            result.status.enabled = false;
+            result.status.event_count = 0;
+            result.status.health = SourceHealth::Unavailable;
+            self.source_status.insert(ToolSource::Cursor, result.status);
+            return;
+        }
+        result.status.enabled = true;
         self.cursor_events = result.events;
         self.cursor_last_fetch = Some(result.fetched_at);
         self.cursor_backfill_progress = result.backfill_progress;
@@ -500,10 +656,14 @@ impl DataEngine {
     }
 
     fn rebuild_local_events_from_cache(&mut self) {
-        let mut non_claude: Vec<UsageEvent> = Vec::new();
+        let mut plain_events: Vec<UsageEvent> = Vec::new();
         let mut claude_records: Vec<ClaudeRecord> = Vec::new();
+        let mut workbuddy_records: Vec<WorkBuddyRecord> = Vec::new();
 
         for entry in self.cache.entries.values() {
+            if !self.enabled_sources.contains(&entry.tool) {
+                continue;
+            }
             match entry.tool {
                 ToolSource::ClaudeCode => {
                     for c in &entry.events {
@@ -512,10 +672,17 @@ impl DataEngine {
                         }
                     }
                 }
-                ToolSource::Antigravity | ToolSource::Codex => {
+                ToolSource::WorkBuddy => {
+                    for c in &entry.events {
+                        if let Some(rec) = c.to_workbuddy() {
+                            workbuddy_records.push(rec);
+                        }
+                    }
+                }
+                ToolSource::Antigravity | ToolSource::Codex | ToolSource::OpenCode => {
                     for c in &entry.events {
                         if let Some(ev) = c.to_usage(entry.tool) {
-                            non_claude.push(ev);
+                            plain_events.push(ev);
                         }
                     }
                 }
@@ -524,10 +691,48 @@ impl DataEngine {
         }
 
         let deduped_claude = claude::deduplicate_global(&claude_records);
-        let mut all = Vec::with_capacity(non_claude.len() + deduped_claude.len());
-        all.extend(non_claude);
+        let deduped_workbuddy = workbuddy::deduplicate_global(&workbuddy_records);
+        let mut all = Vec::with_capacity(
+            plain_events.len() + deduped_claude.len() + deduped_workbuddy.len(),
+        );
+        all.extend(plain_events);
         all.extend(deduped_claude);
+        all.extend(deduped_workbuddy);
         self.local_events = all;
+    }
+}
+
+fn discover_local_files(paths: &DataPaths, tool: ToolSource) -> Vec<PathBuf> {
+    match tool {
+        ToolSource::Antigravity => paths
+            .antigravity_root
+            .as_deref()
+            .map(antigravity::discover_files)
+            .unwrap_or_default(),
+        ToolSource::ClaudeCode => paths
+            .claude_root
+            .as_deref()
+            .map(claude::discover_files)
+            .unwrap_or_default(),
+        ToolSource::Codex => paths
+            .codex_root
+            .as_deref()
+            .map(codex::discover_files)
+            .unwrap_or_default(),
+        ToolSource::WorkBuddy => workbuddy::discover_files(&paths.workbuddy_roots),
+        ToolSource::OpenCode => opencode::discover_files(&paths.opencode_roots),
+        ToolSource::Cursor => Vec::new(),
+    }
+}
+
+fn detect_local_source_present(paths: &DataPaths, tool: ToolSource) -> bool {
+    match tool {
+        ToolSource::Antigravity => paths.antigravity_root.as_deref().is_some_and(Path::exists),
+        ToolSource::ClaudeCode => paths.claude_root.as_deref().is_some_and(Path::exists),
+        ToolSource::Codex => paths.codex_root.as_deref().is_some_and(Path::exists),
+        ToolSource::WorkBuddy => workbuddy::is_detected(&paths.workbuddy_roots),
+        ToolSource::OpenCode => opencode::is_detected(&paths.opencode_roots),
+        ToolSource::Cursor => paths.cursor_cache_path.is_file() || cursor::is_cli_available(),
     }
 }
 
@@ -558,6 +763,14 @@ fn parse_to_compact(
         }
         ToolSource::Codex => {
             let events = codex::parse_file(path, codex_fallback)?;
+            Ok(events.iter().map(CompactEvent::from_usage).collect())
+        }
+        ToolSource::WorkBuddy => {
+            let records = workbuddy::parse_file(path)?;
+            Ok(records.iter().map(CompactEvent::from_workbuddy).collect())
+        }
+        ToolSource::OpenCode => {
+            let events = opencode::parse_file(path)?;
             Ok(events.iter().map(CompactEvent::from_usage).collect())
         }
         ToolSource::Cursor => Ok(Vec::new()),
@@ -1484,6 +1697,8 @@ mod tests {
             claude_root: Some(base.join("cl")),
             codex_root: Some(base.join("cx")),
             codex_config_model: None,
+            workbuddy_roots: Vec::new(),
+            opencode_roots: Vec::new(),
             index_cache_path: base.join("index_cache.json"),
             cursor_cache_path: base.join("cursor_cache.json"),
         };
@@ -1601,6 +1816,8 @@ mod tests {
             claude_root: None,
             codex_root: None,
             codex_config_model: None,
+            workbuddy_roots: Vec::new(),
+            opencode_roots: Vec::new(),
             index_cache_path: base.join("index_cache.json"),
             cursor_cache_path: cursor_path.clone(),
         };
@@ -1624,6 +1841,8 @@ mod tests {
                 event_count: 0,
                 file_count: 1,
                 last_updated: Some(Utc::now()),
+                enabled: true,
+                detected: true,
             },
             fetched_at: Utc::now(),
             backfill_progress: None,
@@ -1662,6 +1881,8 @@ mod tests {
             claude_root: claude::default_root(),
             codex_root: codex::default_root(),
             codex_config_model: codex::read_default_config_model(),
+            workbuddy_roots: workbuddy::default_roots(),
+            opencode_roots: opencode::default_roots(),
             index_cache_path: base.join("index_cache.json"),
             cursor_cache_path: base.join("cursor_cache.json"),
         };
@@ -1707,6 +1928,253 @@ mod tests {
                 .top_models
                 .iter()
                 .map(|m| format!("{} ({}, {})", m.display_name, format_tokens_compact(m.tokens), format_percentage(m.percentage)))
+                .collect::<Vec<_>>()
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_workbuddy_parser_anti_double_count_and_dedup() {
+        let sample = concat!(
+            // Standard WorkBuddy line: input_tokens (38436) already includes cache_read (10624),
+            // and input_tokens + output_tokens == total_tokens (39735).
+            "{\"id\":\"wb-1\",\"timestamp\":1795597622425,\"providerData\":{\"model\":\"deepseek-v4.1-flash-gw\"},\"message\":{\"usage\":{\"input_tokens\":38436,\"output_tokens\":1299,\"total_tokens\":39735,\"cache_read_input_tokens\":10624}}}\n",
+            // Duplicate record id with smaller tokens should NOT overwrite wb-1
+            "{\"id\":\"wb-1\",\"timestamp\":1795597622425,\"providerData\":{\"model\":\"deepseek-v4.1-flash-gw\"},\"message\":{\"usage\":{\"input_tokens\":1000,\"output_tokens\":10,\"total_tokens\":1010,\"cache_read_input_tokens\":500}}}\n",
+            // Model fallback via _meta.model + RFC3339 timestamp
+            "{\"id\":\"wb-2\",\"timestamp\":\"2026-11-26T10:00:00Z\",\"_meta\":{\"model\":\"hy4-preview-gw\"},\"message\":{\"usage\":{\"input_tokens\":10000,\"output_tokens\":500,\"total_tokens\":10500,\"cache_read_input_tokens\":8000}}}\n"
+        );
+        let recs = workbuddy::parse_reader(IoCursor::new(sample)).unwrap();
+        assert_eq!(recs.len(), 2);
+
+        let wb1 = recs.iter().find(|r| r.dedup_key.as_deref() == Some("wb-1")).unwrap();
+        assert_eq!(wb1.event.tool, ToolSource::WorkBuddy);
+        // Zero double-counting: uncached_input = 38436 - 10624 = 27812
+        assert_eq!(wb1.event.breakdown.input_tokens, 27_812);
+        assert_eq!(wb1.event.breakdown.cache_read_tokens, 10_624);
+        assert_eq!(wb1.event.breakdown.output_tokens, 1_299);
+        assert_eq!(wb1.event.breakdown.total_include_cache(), 39_735);
+        assert_eq!(wb1.event.breakdown.total_exclude_cache(), 29_111);
+
+        let wb2 = recs.iter().find(|r| r.dedup_key.as_deref() == Some("wb-2")).unwrap();
+        assert_eq!(wb2.event.raw_model, "hy4-preview-gw");
+        assert_eq!(wb2.event.breakdown.total_include_cache(), 10_500);
+        assert_eq!(wb2.event.breakdown.total_exclude_cache(), 2_500);
+    }
+
+    #[test]
+    fn test_opencode_parser_assistant_messages() {
+        let sample_assistant = r#"{
+            "role": "assistant",
+            "modelID": "deepseek-v4.1-flash",
+            "time": { "created": 1795597600000, "completed": 1795597622000 },
+            "tokens": {
+                "input": 4200,
+                "output": 350,
+                "reasoning": 150,
+                "cache": { "read": 12000, "write": 800 }
+            }
+        }"#;
+        let evs = opencode::parse_str(sample_assistant).unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].tool, ToolSource::OpenCode);
+        assert_eq!(evs[0].raw_model, "deepseek-v4.1-flash");
+        assert_eq!(evs[0].breakdown.input_tokens, 4_200);
+        assert_eq!(evs[0].breakdown.output_tokens, 500); // 350 + 150 reasoning
+        assert_eq!(evs[0].breakdown.cache_read_tokens, 12_000);
+        assert_eq!(evs[0].breakdown.cache_write_tokens, 800);
+        assert_eq!(evs[0].breakdown.total_include_cache(), 17_500);
+        assert_eq!(evs[0].breakdown.total_exclude_cache(), 4_700);
+
+        // User role message must be skipped
+        let sample_user = r#"{"role":"user","time":{"created":1795597600000},"tokens":{"input":100,"output":0}}"#;
+        assert!(opencode::parse_str(sample_user).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_domestic_model_normalization() {
+        let cases = [
+            ("deepseek-v4.1-flash-gw", "DeepSeek V4.1 Flash", Provider::DeepSeek),
+            ("deepseek-v3.2", "DeepSeek V3.2", Provider::DeepSeek),
+            ("deepseek-r1", "DeepSeek R1", Provider::DeepSeek),
+            ("deepseek-chat", "DeepSeek Chat", Provider::DeepSeek),
+            ("deepseek-reasoner", "DeepSeek Reasoner", Provider::DeepSeek),
+            ("hy4-preview-gw", "Hunyuan 4 Preview", Provider::Hunyuan),
+            ("hy4-flash-gw", "Hunyuan 4 Flash", Provider::Hunyuan),
+            ("hy4-gw", "Hunyuan 4", Provider::Hunyuan),
+            ("hunyuan-t1", "Hunyuan T1", Provider::Hunyuan),
+            ("hunyuan-turbos", "Hunyuan TurboS", Provider::Hunyuan),
+            ("claude-sonnet-5.5-gw", "Claude Sonnet 5.5", Provider::Anthropic),
+            ("qwen3-coder", "Qwen 3 Coder", Provider::Qwen),
+            ("qwen2.5-max", "Qwen 2.5 Max", Provider::Qwen),
+            ("qwq-32b", "QwQ 32B", Provider::Qwen),
+            ("glm-5", "GLM 5", Provider::Glm),
+            ("glm-4.5", "GLM 4.5", Provider::Glm),
+            ("glm-4-plus", "GLM 4 Plus", Provider::Glm),
+            ("kimi-k2", "Kimi K2", Provider::Kimi),
+            ("kimi-k1.5", "Kimi K1.5", Provider::Kimi),
+            ("moonshot-v1-128k", "Moonshot V1 128K", Provider::Kimi),
+            ("minimax-m1", "MiniMax M1", Provider::MiniMax),
+            ("minimax-01", "MiniMax 01", Provider::MiniMax),
+            ("doubao-1.5-pro", "Doubao 1.5 Pro", Provider::Doubao),
+            ("doubao-seed", "Doubao Seed", Provider::Doubao),
+        ];
+        for (raw, expected_name, expected_prov) in cases {
+            let norm = normalize::normalize_model(raw, Some(ToolSource::WorkBuddy));
+            assert_eq!(norm.display_name, expected_name, "raw={raw}");
+            assert_eq!(norm.provider, expected_prov, "raw={raw}");
+        }
+    }
+
+    #[test]
+    fn test_optional_source_toggle_and_v2_config_migration() {
+        let base = std::env::temp_dir().join(format!(
+            "token_meter_opt_sources_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let wb_dir = base.join("wb").join("proj1");
+        let oc_dir = base.join("oc").join("sess1");
+        std::fs::create_dir_all(&wb_dir).unwrap();
+        std::fs::create_dir_all(&oc_dir).unwrap();
+
+        std::fs::write(
+            wb_dir.join("session.jsonl"),
+            "{\"id\":\"wb-a\",\"timestamp\":1795597622425,\"providerData\":{\"model\":\"deepseek-v4.1-flash-gw\"},\"message\":{\"usage\":{\"input_tokens\":50000,\"output_tokens\":1000,\"total_tokens\":51000,\"cache_read_input_tokens\":40000}}}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            oc_dir.join("msg1.json"),
+            r#"{"role":"assistant","modelID":"qwen3-coder","time":{"completed":1795597622425},"tokens":{"input":2000,"output":500,"reasoning":0,"cache":{"read":8000,"write":0}}}"#,
+        )
+        .unwrap();
+
+        // v2 config migrates to v3 preserving cursor_ttl_secs and keeping optional sources OFF
+        let cfg_path = base.join("config.json");
+        std::fs::write(
+            &cfg_path,
+            r#"{"config_version":2,"always_on_top":true,"show_orb":true,"orb_x":99.0,"cursor_ttl_secs":21600}"#,
+        )
+        .unwrap();
+        let cfg = AppConfig::load_from(&cfg_path);
+        assert_eq!(cfg.config_version, crate::config::CONFIG_SCHEMA_VERSION);
+        assert_eq!(cfg.cursor_ttl_secs, crate::config::CURSOR_TTL_6H);
+        assert_eq!(cfg.orb_x, Some(99.0));
+        assert!(cfg.is_source_enabled(ToolSource::Antigravity));
+        assert!(!cfg.is_source_enabled(ToolSource::WorkBuddy));
+        assert!(!cfg.is_source_enabled(ToolSource::OpenCode));
+
+        let paths = DataPaths {
+            antigravity_root: None,
+            claude_root: None,
+            codex_root: None,
+            codex_config_model: None,
+            workbuddy_roots: vec![base.join("wb")],
+            opencode_roots: vec![base.join("oc")],
+            index_cache_path: base.join("index_cache.json"),
+            cursor_cache_path: base.join("cursor_cache.json"),
+        };
+
+        let mut engine = DataEngine::with_paths(cfg, paths);
+        engine.refresh_local_full();
+        // Optional sources are detected on disk, disabled by default -> 0 tokens loaded
+        assert!(engine.detect_source_present(ToolSource::WorkBuddy));
+        assert!(engine.detect_source_present(ToolSource::OpenCode));
+        assert_eq!(engine.query(&QueryFilter::default()).total_tokens, 0);
+
+        // Toggle WorkBuddy ON -> immediately parses & exposes DeepSeek V4.1 Flash (Indigo-Violet!)
+        engine.set_source_enabled(ToolSource::WorkBuddy, true);
+        let snap_wb = engine.query(&QueryFilter::default());
+        assert_eq!(snap_wb.total_tokens, 51_000);
+        assert_eq!(snap_wb.top_models[0].display_name, "DeepSeek V4.1 Flash");
+        assert_eq!(snap_wb.top_models[0].primary_tool, ToolSource::WorkBuddy);
+        assert_eq!(snap_wb.top_models[0].subtitle, "WorkBuddy · DeepSeek");
+        assert_eq!(snap_wb.top_models[0].color_hex, 0x7C6CF6);
+
+        // Toggle OpenCode ON -> adds Qwen 3 Coder (Amber-Gold!)
+        engine.set_source_enabled(ToolSource::OpenCode, true);
+        let snap_both = engine.query(&QueryFilter::default());
+        assert_eq!(snap_both.total_tokens, 51_000 + 10_500);
+        let oc_row = snap_both
+            .all_models
+            .iter()
+            .find(|m| m.primary_tool == ToolSource::OpenCode)
+            .unwrap();
+        assert_eq!(oc_row.display_name, "Qwen 3 Coder");
+        assert_eq!(oc_row.subtitle, "OpenCode · Qwen");
+        assert_eq!(oc_row.color_hex, 0xF0C35E);
+
+        // Toggle WorkBuddy OFF -> immediately drops its events cleanly
+        engine.set_source_enabled(ToolSource::WorkBuddy, false);
+        let snap_oc_only = engine.query(&QueryFilter::default());
+        assert_eq!(snap_oc_only.total_tokens, 10_500);
+        let wb_status = snap_oc_only
+            .source_status
+            .iter()
+            .find(|s| s.tool == ToolSource::WorkBuddy)
+            .unwrap();
+        assert!(!wb_status.enabled);
+        assert!(wb_status.detected);
+        assert_eq!(wb_status.event_count, 0);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_real_workbuddy_logs_smoke_if_present() {
+        let roots = workbuddy::default_roots();
+        if !workbuddy::is_detected(&roots) {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!(
+            "token_meter_real_wb_smoke_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let mut cfg = AppConfig::default();
+        assert!(!cfg.is_source_enabled(ToolSource::WorkBuddy));
+        cfg.set_source_enabled(ToolSource::WorkBuddy, true);
+
+        let paths = DataPaths {
+            antigravity_root: None,
+            claude_root: None,
+            codex_root: None,
+            codex_config_model: None,
+            workbuddy_roots: roots,
+            opencode_roots: Vec::new(),
+            index_cache_path: base.join("index_cache.json"),
+            cursor_cache_path: base.join("cursor_cache.json"),
+        };
+
+        let mut engine = DataEngine::with_paths(cfg, paths);
+        let summary = engine.refresh_local_full();
+        assert!(summary.files_scanned > 0);
+
+        let snap = engine.query(&QueryFilter {
+            date_range: DateRange::AllTime,
+            tool_filter: Some(ToolSource::WorkBuddy),
+            metric_mode: MetricMode::IncludeCache,
+        });
+        assert!(snap.total_tokens > 0);
+        let snap_exc = engine.query(&QueryFilter {
+            date_range: DateRange::AllTime,
+            tool_filter: Some(ToolSource::WorkBuddy),
+            metric_mode: MetricMode::ExcludeCache,
+        });
+        assert!(snap_exc.total_tokens > 0 && snap_exc.total_tokens < snap.total_tokens);
+
+        eprintln!(
+            "REAL WORKBUDDY SMOKE: files={} events={} total_inc={} ({}) total_exc={} models={:?}",
+            summary.files_scanned,
+            summary.total_events,
+            format_tokens_compact(snap.total_tokens),
+            snap.total_tokens,
+            format_tokens_compact(snap_exc.total_tokens),
+            snap.all_models
+                .iter()
+                .map(|m| format!("{} [{}] ({})", m.display_name, m.subtitle, format_tokens_compact(m.tokens)))
                 .collect::<Vec<_>>()
         );
 

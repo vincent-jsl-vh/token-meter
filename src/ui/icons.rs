@@ -57,6 +57,8 @@ pub fn agent_icon_path(tool: ToolSource) -> &'static str {
         ToolSource::ClaudeCode => "icons/agent_claude.svg",
         ToolSource::Cursor => "icons/agent_cursor.svg",
         ToolSource::Codex => "icons/agent_codex.svg",
+        ToolSource::WorkBuddy => "icons/agent_workbuddy.svg",
+        ToolSource::OpenCode => "icons/agent_opencode.svg",
     }
 }
 
@@ -67,7 +69,13 @@ pub fn provider_icon_path(provider: Provider) -> &'static str {
         Provider::OpenAI => "icons/provider_openai.svg",
         Provider::Anthropic => "icons/provider_anthropic.svg",
         Provider::Cursor => "icons/provider_cursor.svg",
-        Provider::Other => "icons/provider_generic.svg",
+        Provider::Hunyuan
+        | Provider::Qwen
+        | Provider::Glm
+        | Provider::Kimi
+        | Provider::MiniMax
+        | Provider::Doubao
+        | Provider::Other => "icons/provider_generic.svg",
     }
 }
 
