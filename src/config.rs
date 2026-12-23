@@ -1,10 +1,15 @@
-use crate::model::{MetricMode, SpeedThresholds, ToolSource};
+use crate::model::{DEFAULT_RATE_HALF_LIFE_SECS, MetricMode, SpeedThresholds, ToolSource};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const CONFIG_SCHEMA_VERSION: u32 = 3;
+pub const CONFIG_SCHEMA_VERSION: u32 = 4;
+
+/// Default live fast-scan interval (seconds) for responsive EWMA Orb updates.
+pub const DEFAULT_FAST_RATE_REFRESH_SECS: u64 = 3;
+pub const RATE_HALF_LIFE_MIN_SECS: u64 = 15;
+pub const RATE_HALF_LIFE_MAX_SECS: u64 = 300;
 
 /// Cursor sync interval presets (in seconds). `0` means manual-only.
 pub const CURSOR_TTL_MANUAL: u64 = 0;
@@ -14,8 +19,9 @@ pub const CURSOR_TTL_1D: u64 = 86_400;
 pub const CURSOR_TTL_MIN_SECS: u64 = 300;
 pub const CURSOR_TTL_MAX_SECS: u64 = 604_800;
 
-/// Legacy v1 default Cursor TTL (7 minutes) migrated to 24h on v2+ upgrade.
+/// Legacy defaults migrated cleanly on schema upgrades.
 const LEGACY_CURSOR_TTL_DEFAULT: u64 = 420;
+const LEGACY_FAST_RATE_REFRESH_DEFAULT: u64 = 8;
 
 fn legacy_config_version() -> u32 {
     1
@@ -50,6 +56,8 @@ pub struct AppConfig {
     pub metric_mode: MetricMode,
     pub refresh_secs: u64,
     pub fast_rate_refresh_secs: u64,
+    /// Continuous-time EWMA half-life in seconds (default `45`, clamped `[15, 300]`).
+    pub rate_half_life_secs: u64,
     /// Cursor CLI auto-sync interval in seconds (`0` = manual-only, default `86_400` = 24h).
     pub cursor_ttl_secs: u64,
     /// Active telemetry sources (core 4 enabled by default; optional sources opt-in).
@@ -69,7 +77,8 @@ impl Default for AppConfig {
             orb_y: None,
             metric_mode: MetricMode::IncludeCache,
             refresh_secs: 60,
-            fast_rate_refresh_secs: 8,
+            fast_rate_refresh_secs: DEFAULT_FAST_RATE_REFRESH_SECS,
+            rate_half_life_secs: DEFAULT_RATE_HALF_LIFE_SECS,
             cursor_ttl_secs: CURSOR_TTL_1D,
             enabled_sources: default_enabled_sources(),
         }
@@ -170,16 +179,29 @@ impl AppConfig {
                     cfg.cursor_ttl_secs = CURSOR_TTL_1D;
                     migrated = true;
                 }
+                if cfg.config_version < 3 && cfg.enabled_sources.is_empty() {
+                    cfg.enabled_sources = default_enabled_sources();
+                    migrated = true;
+                }
                 if cfg.config_version < CONFIG_SCHEMA_VERSION {
-                    if cfg.enabled_sources.is_empty() {
-                        cfg.enabled_sources = default_enabled_sources();
+                    if cfg.fast_rate_refresh_secs == LEGACY_FAST_RATE_REFRESH_DEFAULT {
+                        cfg.fast_rate_refresh_secs = DEFAULT_FAST_RATE_REFRESH_SECS;
+                    }
+                    if cfg.speed_thresholds == SpeedThresholds::legacy_v1_defaults() {
+                        cfg.speed_thresholds = SpeedThresholds::default();
+                    }
+                    if cfg.rate_half_life_secs == 0 {
+                        cfg.rate_half_life_secs = DEFAULT_RATE_HALF_LIFE_SECS;
                     }
                     cfg.config_version = CONFIG_SCHEMA_VERSION;
                     migrated = true;
                 }
                 cfg.speed_thresholds = cfg.speed_thresholds.sanitized();
                 cfg.refresh_secs = cfg.refresh_secs.clamp(10, 3600);
-                cfg.fast_rate_refresh_secs = cfg.fast_rate_refresh_secs.clamp(2, 60);
+                cfg.fast_rate_refresh_secs = cfg.fast_rate_refresh_secs.clamp(1, 60);
+                cfg.rate_half_life_secs = cfg
+                    .rate_half_life_secs
+                    .clamp(RATE_HALF_LIFE_MIN_SECS, RATE_HALF_LIFE_MAX_SECS);
                 cfg.cursor_ttl_secs = sanitize_cursor_ttl_secs(cfg.cursor_ttl_secs);
                 if migrated {
                     let _ = cfg.save_to(path);

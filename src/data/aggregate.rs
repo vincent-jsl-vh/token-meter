@@ -3,9 +3,9 @@ use crate::data::normalize::{
     agent_brand_palette, agent_model_key, format_agent_model_subtitle, normalize_model,
 };
 use crate::model::{
-    DailyBucket, DailyModelSlice, DashboardSnapshot, MetricMode, ModelRow, MonthlyBucket,
-    OtherModelsSummary, Provider, QueryFilter, RateSnapshot, SourceStatus, SpeedThresholds,
-    SpeedTier, TokenBreakdown, ToolSource, ToolTokenShare, UsageEvent,
+    DEFAULT_RATE_HALF_LIFE_SECS, DailyBucket, DailyModelSlice, DashboardSnapshot, MetricMode,
+    ModelRow, MonthlyBucket, OtherModelsSummary, Provider, QueryFilter, RateSnapshot, SourceStatus,
+    SpeedThresholds, SpeedTier, TokenBreakdown, ToolSource, ToolTokenShare, UsageEvent,
 };
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -30,12 +30,33 @@ struct DayAccumulator {
     total_tokens: u64,
 }
 
-/// Builds a complete `DashboardSnapshot` from normalized events, filter parameters, thresholds,
-/// and per-tool health statuses.
+/// Builds a complete `DashboardSnapshot` using the default 45s EWMA half-life.
 pub fn build_snapshot(
     all_events: &[UsageEvent],
     filter: &QueryFilter,
     thresholds: SpeedThresholds,
+    source_status: Vec<SourceStatus>,
+    now: DateTime<Utc>,
+    today: NaiveDate,
+) -> DashboardSnapshot {
+    build_snapshot_with_half_life(
+        all_events,
+        filter,
+        thresholds,
+        DEFAULT_RATE_HALF_LIFE_SECS as f64,
+        source_status,
+        now,
+        today,
+    )
+}
+
+/// Builds a complete `DashboardSnapshot` from normalized events, filter parameters, thresholds,
+/// EWMA half-life, and per-tool health statuses.
+pub fn build_snapshot_with_half_life(
+    all_events: &[UsageEvent],
+    filter: &QueryFilter,
+    thresholds: SpeedThresholds,
+    rate_half_life_secs: f64,
     source_status: Vec<SourceStatus>,
     now: DateTime<Utc>,
     today: NaiveDate,
@@ -234,7 +255,13 @@ pub fn build_snapshot(
         (None, None) => 0,
     };
 
-    let rate_snapshot = compute_rate_snapshot(all_events, filter.metric_mode, thresholds, now);
+    let rate_snapshot = compute_rate_snapshot_with_half_life(
+        all_events,
+        filter.metric_mode,
+        thresholds,
+        rate_half_life_secs,
+        now,
+    );
 
     DashboardSnapshot {
         query: *filter,
@@ -258,19 +285,51 @@ pub fn build_snapshot(
     }
 }
 
-/// Computes the real-time 5-minute sliding window rate snapshot for the floating orb.
-///
-/// Aggregated `ToolSource::Cursor` summaries are excluded from the live 5-minute rate because
-/// Cursor's RPC does not return real per-second event timestamps.
+/// Computes the real-time continuous-time EWMA rate snapshot using the default 45s half-life.
 pub fn compute_rate_snapshot(
     all_events: &[UsageEvent],
     metric_mode: MetricMode,
     thresholds: SpeedThresholds,
     now: DateTime<Utc>,
 ) -> RateSnapshot {
-    let window_start = now - Duration::minutes(5);
+    compute_rate_snapshot_with_half_life(
+        all_events,
+        metric_mode,
+        thresholds,
+        DEFAULT_RATE_HALF_LIFE_SECS as f64,
+        now,
+    )
+}
+
+/// Computes the real-time continuous-time exponential moving average (EWMA) token rate snapshot:
+///
+/// - Time constant in minutes: `tau_min = (half_life_secs / 60.0) / ln(2)`
+/// - Each local event at age `dt_secs >= 0` contributes:
+///   `(tokens as f64) * 0.5_f64.powf(dt_secs / half_life_secs) / tau_min` tokens/min.
+/// - Cutoff horizon: `(8.0 * half_life_secs).max(360.0)` seconds (weight `< 0.4%`), with a `+60s`
+///   future clock-skew tolerance.
+/// - Aggregated `ToolSource::Cursor` summaries are excluded because Cursor's RPC does not expose
+///   real per-second event timestamps.
+/// - `tokens_last_5m` continues reporting the exact 5-minute local token sum for compatibility.
+pub fn compute_rate_snapshot_with_half_life(
+    all_events: &[UsageEvent],
+    metric_mode: MetricMode,
+    thresholds: SpeedThresholds,
+    half_life_secs: f64,
+    now: DateTime<Utc>,
+) -> RateSnapshot {
+    let h_secs = if half_life_secs.is_finite() {
+        half_life_secs.clamp(15.0, 300.0)
+    } else {
+        DEFAULT_RATE_HALF_LIFE_SECS as f64
+    };
+    let tau_min = (h_secs / 60.0) / std::f64::consts::LN_2;
+    let horizon_secs = (8.0 * h_secs).max(360.0);
+    let horizon_start = now - Duration::milliseconds((horizon_secs * 1000.0).round() as i64);
+    let window_5m_start = now - Duration::minutes(5);
     let skew_cap = now + Duration::seconds(60);
 
+    let mut ewma_tokens_per_min: f64 = 0.0;
     let mut tokens_last_5m: u64 = 0;
     let mut latest_ts: Option<DateTime<Utc>> = None;
     let mut latest_model: Option<(String, ToolSource)> = None;
@@ -279,21 +338,35 @@ pub fn compute_rate_snapshot(
         if ev.tool == ToolSource::Cursor {
             continue;
         }
-        if ev.timestamp < window_start || ev.timestamp > skew_cap {
+        if ev.timestamp > skew_cap {
             continue;
         }
         let eff = ev.breakdown.total_for(metric_mode);
         if eff == 0 {
             continue;
         }
-        tokens_last_5m = tokens_last_5m.saturating_add(eff);
+        if ev.timestamp >= window_5m_start {
+            tokens_last_5m = tokens_last_5m.saturating_add(eff);
+        }
+        if ev.timestamp < horizon_start {
+            continue;
+        }
+
+        let dt_secs = (now - ev.timestamp).num_milliseconds().max(0) as f64 / 1000.0;
+        let weight = 0.5_f64.powf(dt_secs / h_secs);
+        ewma_tokens_per_min += (eff as f64) * weight / tau_min;
+
         if latest_ts.is_none_or(|t| ev.timestamp >= t) {
             latest_ts = Some(ev.timestamp);
             latest_model = Some((ev.raw_model.clone(), ev.tool));
         }
     }
 
-    let tokens_per_min = tokens_last_5m as f64 / 5.0;
+    let tokens_per_min = if !ewma_tokens_per_min.is_finite() || ewma_tokens_per_min < 1.0 {
+        0.0
+    } else {
+        ewma_tokens_per_min
+    };
     let (speed_tier, tier_progress, overall_progress) = thresholds.classify(tokens_per_min);
 
     let (active_model_name, active_provider, active_provider_color) =

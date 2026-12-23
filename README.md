@@ -4,7 +4,7 @@ A lightweight, native desktop floating widget and dark-glass analytics dashboard
 
 ## Features
 
-- **Circular Floating Orb**: Compact 62px dark-glass desktop badge with a live 5-minute sliding speed ring (`Idle` → `Walk` → `Bike` → `Car` → `Plane` → `Rocket`), procedurally animated vector speed icons (walking figure, rotating bike spokes, zooming car, gliding plane, flickering rocket), hover rate + active model tooltip, smooth dragging with persisted position, and click-through outside the circle.
+- **Circular Floating Orb**: Compact 62px dark-glass desktop badge driven by a continuous-time EWMA live token rate (45s half-life, 3s recent-file scan) with smooth exponential coast-down (`Idle` → `Walk` → `Bike` → `Car` → `Plane` → `Rocket`), procedurally animated vector speed icons (walking figure, rotating bike spokes, zooming car, gliding plane, flickering rocket), hover rate + active model tooltip, smooth dragging with persisted position, and click-through outside the circle.
 - **Dark-Glass Stats Card**:
   - Jewel-cut **segmented 180° semi-circular arc gauge** with parallel gaps, rounded corners, luminous gradients, crisp 1px rim highlights, and bidirectional hover linking with the model list.
   - **Agent-Brand Grouping & 1:1 Palette**: Groups usage cleanly by `(Model, Agent)` with dedicated brand icons and color families (**Antigravity** Electric Blue, **Claude Code** Coral-Champagne, **Cursor** Mint-Emerald, **Codex** Porcelain-Silver, plus optional **WorkBuddy** Indigo-Violet and **OpenCode** Amber-Gold) and clean model normalization across global and domestic LLMs (Gemini, Claude, GPT, DeepSeek, Hunyuan, Qwen, GLM, Kimi, MiniMax, Doubao).

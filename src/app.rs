@@ -456,8 +456,10 @@ impl TokenMeterApp {
         })
         .detach();
 
-        // 2) Fast live-rate refresh loop (every fast_rate_refresh_secs, default 8s)
-        let fast_secs = self.config.fast_rate_refresh_secs.max(3);
+        // 3) Fast live-rate refresh loop (every fast_rate_refresh_secs, default 3s).
+        // Recomputes continuous-time EWMA against `Utc::now()` even with zero disk writes so the
+        // orb coasts smoothly down (Rocket -> Plane -> Car -> Bike -> Walk -> Idle) in real time.
+        let fast_secs = self.config.fast_rate_refresh_secs.max(1);
         let bg_fast = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
             loop {
@@ -480,9 +482,20 @@ impl TokenMeterApp {
 
                 if let Some(rate) = rate {
                     let ok = this.update(cx, |this, cx| {
-                        if this.snapshot.rate_snapshot != rate {
-                            this.snapshot.rate_snapshot = rate;
+                        let prev = &this.snapshot.rate_snapshot;
+                        let active_or_decaying = prev.speed_tier != SpeedTier::Idle
+                            || rate.speed_tier != SpeedTier::Idle
+                            || (prev.tokens_per_min - rate.tokens_per_min).abs() >= 1.0
+                            || prev.active_model_name != rate.active_model_name;
+                        let tray_changed = prev.speed_tier != rate.speed_tier
+                            || format_rate_compact(prev.tokens_per_min)
+                                != format_rate_compact(rate.tokens_per_min);
+
+                        this.snapshot.rate_snapshot = rate;
+                        if tray_changed {
                             this.sync_tray();
+                        }
+                        if active_or_decaying {
                             cx.notify();
                         }
                     });

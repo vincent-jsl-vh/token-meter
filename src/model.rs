@@ -519,11 +519,14 @@ impl SpeedTier {
     }
 }
 
-/// Configurable thresholds (in tokens/minute over the 5-minute sliding window).
-/// Default values are calibrated against real local usage percentiles (P20/P40/P60/P80/P95).
+/// Default exponential moving average half-life (seconds) for the live token rate kernel.
+pub const DEFAULT_RATE_HALF_LIFE_SECS: u64 = 45;
+
+/// Configurable thresholds (in tokens/minute for the continuous-time EWMA live rate).
+/// Default values are calibrated against real local H=45s EWMA active-tick percentiles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpeedThresholds {
-    /// Minimum tokens/min to exit `Idle` and enter `Snail` (must be >= 1).
+    /// Minimum tokens/min to exit `Idle` and enter `Walk` (`SpeedTier::Snail`, must be >= 1).
     pub snail_min: u64,
     pub bike_min: u64,
     pub car_min: u64,
@@ -533,9 +536,24 @@ pub struct SpeedThresholds {
 
 impl Default for SpeedThresholds {
     fn default() -> Self {
-        // Calibrated against real local 5-minute active window distribution
-        // (31,200 active windows across Antigravity + Claude Code + Codex:
-        //  P20=202K, P40=395K, P60=637K, P80=1.05M, P95=1.99M tok/min).
+        // Calibrated against real local H=45s EWMA distribution across 81,937 events
+        // (197,020 10s active ticks: P10=23K, P20=87K / 162K(>=20K), P40=319K / 393K,
+        //  P60=615K / 680K, P80=1.09M / 1.15M, P95=2.13M / 2.21M tok/min).
+        // `snail_min = 30_000` provides a clean Idle snap floor so stopping after an active
+        // session coasts smoothly down Rocket -> Plane -> Car -> Bike -> Walk -> Idle.
+        Self {
+            snail_min: 30_000,
+            bike_min: 180_000,
+            car_min: 450_000,
+            plane_min: 1_100_000,
+            rocket_min: 2_200_000,
+        }
+    }
+}
+
+impl SpeedThresholds {
+    /// Legacy v1-v3 5-minute boxcar defaults, used only to migrate untouched user configs cleanly.
+    pub const fn legacy_v1_defaults() -> Self {
         Self {
             snail_min: 1,
             bike_min: 200_000,
@@ -544,9 +562,6 @@ impl Default for SpeedThresholds {
             rocket_min: 2_000_000,
         }
     }
-}
-
-impl SpeedThresholds {
     /// Ensures thresholds are strictly monotonic and valid.
     pub fn sanitized(self) -> Self {
         let snail = self.snail_min.max(1);
@@ -598,7 +613,7 @@ impl SpeedThresholds {
     }
 }
 
-/// Real-time 5-minute sliding window consumption rate for the floating orb & tray tooltip.
+/// Real-time continuous-time EWMA consumption rate for the floating orb & tray tooltip.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RateSnapshot {
     pub tokens_per_min: f64,

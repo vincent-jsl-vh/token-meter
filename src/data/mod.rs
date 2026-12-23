@@ -8,7 +8,9 @@ pub mod normalize;
 pub mod opencode;
 pub mod workbuddy;
 
-use crate::config::{AppConfig, sanitize_cursor_ttl_secs};
+use crate::config::{
+    AppConfig, RATE_HALF_LIFE_MAX_SECS, RATE_HALF_LIFE_MIN_SECS, sanitize_cursor_ttl_secs,
+};
 use crate::data::cache::{CachedFileEntry, CompactEvent, FileFingerprint, IndexCache};
 use crate::data::claude::ClaudeRecord;
 use crate::data::cursor::CursorFetchResult;
@@ -86,17 +88,27 @@ impl DataPaths {
 pub struct DataEngine {
     paths: DataPaths,
     thresholds: SpeedThresholds,
+    rate_half_life_secs: u64,
     cursor_ttl_secs: u64,
     enabled_sources: BTreeSet<ToolSource>,
     cache: IndexCache,
     /// Flat combined local events across all currently-enabled local tools.
     local_events: Vec<UsageEvent>,
+    /// Subset of `local_events` within the last 2 hours for sub-millisecond 3s EWMA updates.
+    recent_rate_events: Vec<UsageEvent>,
     /// Cached Cursor events loaded from disk or background CLI fetch (empty when Cursor disabled).
     cursor_events: Vec<UsageEvent>,
     cursor_last_fetch: Option<DateTime<Utc>>,
     cursor_backfill_progress: Option<(usize, usize)>,
     source_status: HashMap<ToolSource, SourceStatus>,
     cache_dirty: AtomicBool,
+    /// Recently-active local files tracked for sub-millisecond 3s `refresh_recent` checks.
+    recent_hot_files: Vec<(ToolSource, PathBuf)>,
+    /// Timestamp of last directory discovery pass for `refresh_recent` (re-walks every 15s or
+    /// immediately whenever any watched top-level root directory's mtime changes).
+    last_recent_discover: Option<Instant>,
+    /// Last observed mtimes of top-level source roots to detect newly created sessions fast.
+    root_dir_mtimes: HashMap<PathBuf, SystemTime>,
 }
 
 impl DataEngine {
@@ -170,18 +182,26 @@ impl DataEngine {
         }
         source_status.insert(ToolSource::Cursor, cursor_status);
 
+        let rate_half_life_secs = config
+            .rate_half_life_secs
+            .clamp(RATE_HALF_LIFE_MIN_SECS, RATE_HALF_LIFE_MAX_SECS);
         let mut engine = Self {
             paths,
             thresholds: config.speed_thresholds.sanitized(),
+            rate_half_life_secs,
             cursor_ttl_secs,
             enabled_sources,
             cache,
             local_events: Vec::new(),
+            recent_rate_events: Vec::new(),
             cursor_events,
             cursor_last_fetch,
             cursor_backfill_progress,
             source_status,
             cache_dirty: AtomicBool::new(false),
+            recent_hot_files: Vec::new(),
+            last_recent_discover: None,
+            root_dir_mtimes: HashMap::new(),
         };
         engine.rebuild_local_events_from_cache();
         engine
@@ -189,6 +209,15 @@ impl DataEngine {
 
     pub fn cursor_cache_path(&self) -> &Path {
         &self.paths.cursor_cache_path
+    }
+
+    pub fn rate_half_life_secs(&self) -> u64 {
+        self.rate_half_life_secs
+    }
+
+    pub fn set_rate_half_life_secs(&mut self, half_life_secs: u64) {
+        self.rate_half_life_secs =
+            half_life_secs.clamp(RATE_HALF_LIFE_MIN_SECS, RATE_HALF_LIFE_MAX_SECS);
     }
 
     pub fn is_source_enabled(&self, tool: ToolSource) -> bool {
@@ -379,6 +408,7 @@ impl DataEngine {
             *file_counts.entry(*tool).or_insert(0) += 1;
         }
         self.update_local_source_statuses(&file_counts, now);
+        self.update_recent_hot_set_from_discovered(&discovered);
 
         if files_reparsed > 0 || removed_any {
             self.cache_dirty.store(true, Ordering::Relaxed);
@@ -461,9 +491,11 @@ impl DataEngine {
         }
     }
 
-    /// Fast hot-path pass for the live orb rate: inspects only enabled local files modified
-    /// within the last `lookback_mins` minutes (e.g., 10 min) and reparses only those whose
-    /// `(mtime, size)` actually changed. Takes a few milliseconds.
+    /// Fast hot-path pass for 3s live EWMA orb updates:
+    /// - Re-stats the small `recent_hot_files` set (typically 1-5 active files -> `<1ms` warm).
+    /// - Re-walks enabled source directories only when a watched root directory's mtime changes,
+    ///   when `recent_hot_files` has not been seeded yet, or every 15s (to pick up brand-new
+    ///   nested session files cleanly without walking 1,000+ files every 3s).
     pub fn refresh_recent(&mut self, lookback_mins: u64) -> RateSnapshot {
         self.refresh_recent_for_mode(lookback_mins, MetricMode::IncludeCache)
     }
@@ -473,35 +505,71 @@ impl DataEngine {
         lookback_mins: u64,
         metric_mode: MetricMode,
     ) -> RateSnapshot {
+        const REDISCOVER_INTERVAL_SECS: u64 = 15;
         let cutoff = SystemTime::now()
             .checked_sub(std::time::Duration::from_secs(lookback_mins.max(1) * 60))
             .unwrap_or(SystemTime::UNIX_EPOCH);
 
+        let root_changed = self.check_and_update_root_mtimes();
+        let need_rediscover = root_changed
+            || self.last_recent_discover.is_none_or(|t| {
+                t.elapsed() >= std::time::Duration::from_secs(REDISCOVER_INTERVAL_SECS)
+            });
+
         let mut candidates: Vec<(ToolSource, PathBuf, String, FileFingerprint)> = Vec::new();
-        for tool in [
-            ToolSource::Antigravity,
-            ToolSource::ClaudeCode,
-            ToolSource::Codex,
-            ToolSource::WorkBuddy,
-            ToolSource::OpenCode,
-        ] {
-            if !self.is_source_enabled(tool) {
-                continue;
-            }
-            for p in discover_local_files(&self.paths, tool) {
-                let Ok(meta) = std::fs::metadata(&p) else {
-                    continue;
-                };
-                let Ok(modified) = meta.modified() else {
-                    continue;
-                };
-                if modified < cutoff {
+
+        if need_rediscover {
+            let hot_cutoff = SystemTime::now()
+                .checked_sub(std::time::Duration::from_secs(
+                    lookback_mins.max(30) * 60,
+                ))
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            let mut new_hot: Vec<(ToolSource, PathBuf)> = Vec::new();
+            for tool in [
+                ToolSource::Antigravity,
+                ToolSource::ClaudeCode,
+                ToolSource::Codex,
+                ToolSource::WorkBuddy,
+                ToolSource::OpenCode,
+            ] {
+                if !self.is_source_enabled(tool) {
                     continue;
                 }
+                for p in discover_local_files(&self.paths, tool) {
+                    let Ok(meta) = std::fs::metadata(&p) else {
+                        continue;
+                    };
+                    let Ok(modified) = meta.modified() else {
+                        continue;
+                    };
+                    if modified >= hot_cutoff {
+                        new_hot.push((tool, p.clone()));
+                    }
+                    if modified < cutoff {
+                        continue;
+                    }
+                    let fp = FileFingerprint::from_metadata(&meta);
+                    let key = path_cache_key(&p);
+                    if !self.cache.is_fresh(&key, fp) {
+                        candidates.push((tool, p, key, fp));
+                    }
+                }
+            }
+            self.recent_hot_files = new_hot;
+            self.last_recent_discover = Some(Instant::now());
+        } else {
+            // Fast path: stat ONLY the active hot files (~1-5 files, sub-millisecond).
+            for (tool, p) in &self.recent_hot_files {
+                if !self.is_source_enabled(*tool) {
+                    continue;
+                }
+                let Ok(meta) = std::fs::metadata(p) else {
+                    continue;
+                };
                 let fp = FileFingerprint::from_metadata(&meta);
-                let key = path_cache_key(&p);
+                let key = path_cache_key(p);
                 if !self.cache.is_fresh(&key, fp) {
-                    candidates.push((tool, p, key, fp));
+                    candidates.push((*tool, p.clone(), key, fp));
                 }
             }
         }
@@ -548,6 +616,67 @@ impl DataEngine {
         }
 
         self.current_rate(metric_mode)
+    }
+
+    fn update_recent_hot_set_from_discovered(
+        &mut self,
+        discovered: &[(ToolSource, PathBuf, FileFingerprint)],
+    ) {
+        let now_secs = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let hot_cutoff_secs = now_secs.saturating_sub(30 * 60);
+        self.recent_hot_files = discovered
+            .iter()
+            .filter(|(_, _, fp)| fp.mtime_secs >= hot_cutoff_secs)
+            .map(|(tool, path, _)| (*tool, path.clone()))
+            .collect();
+        let _ = self.check_and_update_root_mtimes();
+        self.last_recent_discover = Some(Instant::now());
+    }
+
+    fn check_and_update_root_mtimes(&mut self) -> bool {
+        let mut changed = false;
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        if self.is_source_enabled(ToolSource::Antigravity)
+            && let Some(r) = self.paths.antigravity_root.as_ref()
+        {
+            dirs.push(r.clone());
+        }
+        if self.is_source_enabled(ToolSource::ClaudeCode)
+            && let Some(r) = self.paths.claude_root.as_ref()
+        {
+            dirs.push(r.clone());
+        }
+        if self.is_source_enabled(ToolSource::Codex)
+            && let Some(r) = self.paths.codex_root.as_ref()
+        {
+            dirs.push(r.clone());
+        }
+        if self.is_source_enabled(ToolSource::WorkBuddy) {
+            dirs.extend(self.paths.workbuddy_roots.iter().cloned());
+        }
+        if self.is_source_enabled(ToolSource::OpenCode) {
+            dirs.extend(self.paths.opencode_roots.iter().cloned());
+        }
+
+        for dir in dirs {
+            let Ok(meta) = std::fs::metadata(&dir) else {
+                continue;
+            };
+            let Ok(mtime) = meta.modified() else {
+                continue;
+            };
+            match self.root_dir_mtimes.get(&dir) {
+                Some(&prev) if prev == mtime => {}
+                _ => {
+                    self.root_dir_mtimes.insert(dir, mtime);
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     /// Returns `true` when Cursor is enabled and the Cursor TTL has expired.
@@ -638,10 +767,11 @@ impl DataEngine {
             .filter_map(|t| self.source_status.get(t).cloned())
             .collect();
 
-        let mut snap = aggregate::build_snapshot(
+        let mut snap = aggregate::build_snapshot_with_half_life(
             &combined,
             filter,
             self.thresholds,
+            self.rate_half_life_secs as f64,
             status_list,
             now,
             today,
@@ -650,9 +780,15 @@ impl DataEngine {
         snap
     }
 
-    /// Computes the current 5-minute sliding rate snapshot directly.
+    /// Computes the current continuous-time EWMA rate snapshot directly using the hot recent slice.
     pub fn current_rate(&self, mode: MetricMode) -> RateSnapshot {
-        aggregate::compute_rate_snapshot(&self.local_events, mode, self.thresholds, Utc::now())
+        aggregate::compute_rate_snapshot_with_half_life(
+            &self.recent_rate_events,
+            mode,
+            self.thresholds,
+            self.rate_half_life_secs as f64,
+            Utc::now(),
+        )
     }
 
     fn rebuild_local_events_from_cache(&mut self) {
@@ -698,6 +834,14 @@ impl DataEngine {
         all.extend(plain_events);
         all.extend(deduped_claude);
         all.extend(deduped_workbuddy);
+        // Keep only the last 2 hours of local events in `recent_rate_events` (comfortably exceeds
+        // max 8 * 300s = 40min EWMA horizon + 5min boxcar) so 3s live rate ticks run in < 1ms.
+        let recent_cutoff = Utc::now() - chrono::Duration::hours(2);
+        self.recent_rate_events = all
+            .iter()
+            .filter(|ev| ev.timestamp >= recent_cutoff)
+            .cloned()
+            .collect();
         self.local_events = all;
     }
 }
@@ -1593,17 +1737,17 @@ mod tests {
         assert_eq!(idle.speed_tier, SpeedTier::Idle);
         assert_eq!(idle.tokens_last_5m, 0);
 
-        // Events inside vs outside 5-min window + Cursor ignored for live rate
+        // Events inside vs outside EWMA horizon + Cursor ignored for live rate
         let evs = vec![
-            // Outside window (6 min ago) -> excluded
+            // Outside 8*H=360s horizon (7 min ago) -> excluded from both EWMA and 5-min sum
             UsageEvent {
-                timestamp: now - Duration::minutes(6),
+                timestamp: now - Duration::minutes(7),
                 local_date: today,
                 tool: ToolSource::Antigravity,
                 raw_model: "gemini-4-neon-xhigh".to_string(),
                 breakdown: TokenBreakdown::new(10_000_000, 0, 0, 0),
             },
-            // Cursor event inside window -> excluded from live rate
+            // Cursor event inside horizon -> excluded from live rate
             UsageEvent {
                 timestamp: now - Duration::minutes(1),
                 local_date: today,
@@ -1611,7 +1755,8 @@ mod tests {
                 raw_model: "default".to_string(),
                 breakdown: TokenBreakdown::new(50_000_000, 0, 0, 0),
             },
-            // Inside window: 3,000,000 tokens over 5 min = 600,000 tok/min -> Car tier (450K..1M)
+            // 90s ago (= 2 * H = 2 * 45s): weight = 0.25.
+            // EWMA rate = 3_000_000 * 0.25 / tau_min ≈ 693,147 tok/min -> Car tier (450K..1.1M)
             UsageEvent {
                 timestamp: now - Duration::seconds(90),
                 local_date: today,
@@ -1622,7 +1767,9 @@ mod tests {
         ];
         let snap = aggregate::compute_rate_snapshot(&evs, MetricMode::IncludeCache, th, now);
         assert_eq!(snap.tokens_last_5m, 3_000_000);
-        assert!((snap.tokens_per_min - 600_000.0).abs() < 0.01);
+        let tau_min = (45.0_f64 / 60.0) / std::f64::consts::LN_2;
+        let expected_rate = 3_000_000.0 * 0.25 / tau_min;
+        assert!((snap.tokens_per_min - expected_rate).abs() < 1.0);
         assert_eq!(snap.speed_tier, SpeedTier::Car);
         assert_eq!(snap.active_model_name.as_deref(), Some("Gemini 4 Neon"));
         assert_eq!(snap.active_provider, Some(Provider::Google));
@@ -1632,11 +1779,93 @@ mod tests {
         assert_eq!(SpeedTier::Snail.label_zh(), "步行");
         assert_eq!(SpeedTier::Snail.label_en(), "Walk");
         assert_eq!(th.classify(0.0).0, SpeedTier::Idle);
+        assert_eq!(th.classify(29_999.0).0, SpeedTier::Idle);
         assert_eq!(th.classify(50_000.0).0, SpeedTier::Snail);
         assert_eq!(th.classify(250_000.0).0, SpeedTier::Bike);
         assert_eq!(th.classify(600_000.0).0, SpeedTier::Car);
         assert_eq!(th.classify(1_500_000.0).0, SpeedTier::Plane);
         assert_eq!(th.classify(2_500_000.0).0, SpeedTier::Rocket);
+    }
+
+    #[test]
+    fn test_ewma_convergence_half_life_and_smooth_coast_down() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 23, 12, 0, 0).unwrap();
+        let today = now.date_naive();
+        let th = SpeedThresholds::default();
+        let h = 45.0_f64;
+        let tau_min = (h / 60.0) / std::f64::consts::LN_2;
+
+        // 1. Steady-state convergence: constant 600,000 tok/min (10,000 tok/sec over 360s)
+        let steady: Vec<UsageEvent> = (0..360)
+            .map(|sec_ago| UsageEvent {
+                timestamp: now - Duration::seconds(sec_ago),
+                local_date: today,
+                tool: ToolSource::Antigravity,
+                raw_model: "gemini-4-neon-xhigh".to_string(),
+                breakdown: TokenBreakdown::new(10_000, 0, 0, 0),
+            })
+            .collect();
+        let steady_snap = aggregate::compute_rate_snapshot_with_half_life(
+            &steady,
+            MetricMode::IncludeCache,
+            th,
+            h,
+            now,
+        );
+        // Theoretical convergence within 1.5% of 600,000 tok/min (Car tier)
+        assert!(
+            (steady_snap.tokens_per_min - 600_000.0).abs() / 600_000.0 < 0.015,
+            "expected ~600,000 tok/min, got {}",
+            steady_snap.tokens_per_min
+        );
+        assert_eq!(steady_snap.speed_tier, SpeedTier::Car);
+
+        // 2. Exact half-life halving and smooth multi-tier coast-down (Rocket -> Plane -> Car -> Bike -> Walk -> Idle)
+        let burst = vec![UsageEvent {
+            timestamp: now,
+            local_date: today,
+            tool: ToolSource::ClaudeCode,
+            raw_model: "claude-opus-5-5".to_string(),
+            breakdown: TokenBreakdown::new(500_000, 100_000, 2_400_000, 0), // 3,000,000 tokens
+        }];
+        let eval_at = |elapsed_secs: i64| {
+            aggregate::compute_rate_snapshot_with_half_life(
+                &burst,
+                MetricMode::IncludeCache,
+                th,
+                h,
+                now + Duration::seconds(elapsed_secs),
+            )
+        };
+
+        let r0 = eval_at(0);
+        let r1 = eval_at(45);
+        let r2 = eval_at(90);
+        let r3 = eval_at(135);
+        let r5 = eval_at(225);
+        let r7 = eval_at(315);
+        let r_far = eval_at(400);
+
+        let expected_r0 = 3_000_000.0 / tau_min; // ~2,772,589 tok/min
+        assert!((r0.tokens_per_min - expected_r0).abs() < 1.0);
+        assert!((r1.tokens_per_min - r0.tokens_per_min * 0.5).abs() < 1.0);
+        assert!((r2.tokens_per_min - r0.tokens_per_min * 0.25).abs() < 1.0);
+        assert!((r3.tokens_per_min - r0.tokens_per_min * 0.125).abs() < 1.0);
+
+        assert_eq!(r0.speed_tier, SpeedTier::Rocket);
+        assert_eq!(r1.speed_tier, SpeedTier::Plane);
+        assert_eq!(r2.speed_tier, SpeedTier::Car);
+        assert_eq!(r3.speed_tier, SpeedTier::Bike);
+        assert_eq!(r5.speed_tier, SpeedTier::Snail);
+        assert_eq!(r7.speed_tier, SpeedTier::Idle);
+        assert_eq!(r_far.speed_tier, SpeedTier::Idle);
+        assert_eq!(r_far.tokens_per_min, 0.0);
+
+        // No 60s cliff drop: 59s vs 61s decays smoothly by ~3%
+        let r59 = eval_at(59);
+        let r61 = eval_at(61);
+        let ratio = r61.tokens_per_min / r59.tokens_per_min;
+        assert!(ratio > 0.96 && ratio < 0.98, "unexpected 60s jump ratio: {ratio}");
     }
 
     #[test]
@@ -1730,7 +1959,8 @@ mod tests {
         std::fs::write(ag_dir.join("transcript.jsonl"), format!("{existing}{line2}")).unwrap();
         let rate = engine2.refresh_recent(10);
         assert_eq!(rate.tokens_last_5m, 1_525_000);
-        assert_eq!(rate.speed_tier, SpeedTier::Bike);
+        // Immediate EWMA takeoff: 1,525,000 / 1.082 ≈ 1.41M tok/min -> Plane tier!
+        assert_eq!(rate.speed_tier, SpeedTier::Plane);
         assert_eq!(rate.active_model_name.as_deref(), Some("Gemini 4 Neon"));
 
         let _ = std::fs::remove_dir_all(&base);
@@ -1777,6 +2007,58 @@ mod tests {
         std::fs::write(&cfg_path, "{ not valid json").unwrap();
         let fallback = AppConfig::load_from(&cfg_path);
         assert_eq!(fallback, AppConfig::default());
+
+        // v3 -> v4 migration upgrades untouched 8s fast scan + v1-v3 thresholds to EWMA defaults
+        // while preserving user's orb_x/orb_y, cursor_ttl_secs, autostart, and enabled_sources
+        let v3_default_json = r#"{
+            "config_version": 3,
+            "speed_thresholds": {
+                "snail_min": 1,
+                "bike_min": 200000,
+                "car_min": 450000,
+                "plane_min": 1000000,
+                "rocket_min": 2000000
+            },
+            "always_on_top": true,
+            "show_orb": true,
+            "autostart": true,
+            "orb_x": 888.0,
+            "orb_y": 444.0,
+            "fast_rate_refresh_secs": 8,
+            "cursor_ttl_secs": 86400,
+            "enabled_sources": ["antigravity", "claude_code", "codex", "cursor", "work_buddy"]
+        }"#;
+        std::fs::write(&cfg_path, v3_default_json).unwrap();
+        let mig_v4 = AppConfig::load_from(&cfg_path);
+        assert_eq!(mig_v4.config_version, 4);
+        assert_eq!(mig_v4.fast_rate_refresh_secs, 3);
+        assert_eq!(mig_v4.rate_half_life_secs, 45);
+        assert_eq!(mig_v4.speed_thresholds, SpeedThresholds::default());
+        assert_eq!(mig_v4.orb_x, Some(888.0));
+        assert_eq!(mig_v4.orb_y, Some(444.0));
+        assert!(mig_v4.autostart);
+        assert!(mig_v4.is_source_enabled(ToolSource::WorkBuddy));
+
+        // v3 -> v4 migration preserves custom user speed_thresholds & custom fast_rate_refresh_secs
+        let v3_custom_json = r#"{
+            "config_version": 3,
+            "speed_thresholds": {
+                "snail_min": 10000,
+                "bike_min": 100000,
+                "car_min": 300000,
+                "plane_min": 800000,
+                "rocket_min": 1500000
+            },
+            "fast_rate_refresh_secs": 5,
+            "cursor_ttl_secs": 3600
+        }"#;
+        std::fs::write(&cfg_path, v3_custom_json).unwrap();
+        let mig_custom = AppConfig::load_from(&cfg_path);
+        assert_eq!(mig_custom.config_version, 4);
+        assert_eq!(mig_custom.fast_rate_refresh_secs, 5);
+        assert_eq!(mig_custom.rate_half_life_secs, 45);
+        assert_eq!(mig_custom.speed_thresholds.snail_min, 10_000);
+        assert_eq!(mig_custom.speed_thresholds.rocket_min, 1_500_000);
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1915,12 +2197,20 @@ mod tests {
         let warm = engine2.refresh_local_full();
         assert!(warm.files_reparsed <= 25);
 
+        // Benchmark warm 3s fast-path `refresh_recent` latency
+        let recent_t0 = std::time::Instant::now();
+        let live_rate = engine2.refresh_recent(10);
+        let recent_us = recent_t0.elapsed().as_micros();
+
         eprintln!(
-            "REAL LOG SMOKE: files={} cold={}ms warm={}ms (reparsed={}) total_inc={} total_exc={} range={} top5={:?}",
+            "REAL LOG SMOKE: files={} cold={}ms warm={}ms (reparsed={}) recent_3s={}us live_rate={} ({:?}) total_inc={} total_exc={} range={} top5={:?}",
             cold.files_scanned,
             cold.elapsed_ms,
             warm.elapsed_ms,
             warm.files_reparsed,
+            recent_us,
+            format_rate_compact(live_rate.tokens_per_min),
+            live_rate.speed_tier,
             format_tokens_compact(snap_inc.total_tokens),
             format_tokens_compact(snap_exc.total_tokens),
             snap_inc.formatted_date_range(),
